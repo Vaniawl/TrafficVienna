@@ -17,7 +17,6 @@ struct ServiceStatusCard: View {
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("service-status-card")
-        .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(accessibilityLabel))
         .accessibilityHint(Text("Opens alerts"))
         .accessibilityInputLabels([Text("Service status"), Text("Alerts")])

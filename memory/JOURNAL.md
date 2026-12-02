@@ -18,6 +18,12 @@
   126 unit/integration tests plus two UI smoke journeys. The smoke tests now
   close a system search keyboard restored after back navigation before selecting
   the next tab. Physical-device and App Store release checks were not run.
+- The optional iOS 27 accessibility audit exposed duplicate named wrappers on
+  dashboard buttons. Keep their custom spoken labels on the native buttons,
+  without a second accessibility container. The optional audit is not green:
+  it still reports Dynamic Type and contrast findings. Simulator captures
+  confirm the flagged Nearby headings scale; token contrast is verified.
+  Manual VoiceOver traversal was not performed.
 
 ## 2026-10-01 — Provider methods and Markdown resource corrections
 

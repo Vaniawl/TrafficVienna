@@ -51,7 +51,6 @@ struct FavoriteNextDepartureCard: View {
             .contentShape(.rect(cornerRadius: CornerRadius.xl))
         }
         .buttonStyle(.plain)
-        .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(accessibilityLabel))
         .accessibilityHint(Text("Opens favourites"))
         .accessibilityInputLabels([Text("Next departure"), Text("View favourites")])
