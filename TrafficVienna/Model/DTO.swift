@@ -25,17 +25,21 @@ nonisolated struct MonitorResponse: Decodable {
 nonisolated struct DataBlock: Decodable {
     let monitors: [Monitor]
     let trafficInfos: [TrafficInfo]?
+    let containsMonitorList: Bool
 
     enum CodingKeys: String, CodingKey { case monitors, trafficInfos }
 
     init(monitors: [Monitor], trafficInfos: [TrafficInfo]?) {
         self.monitors = monitors
         self.trafficInfos = trafficInfos
+        containsMonitorList = true
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        monitors = try c.decodeIfPresent([Monitor].self, forKey: .monitors) ?? []
+        let monitors = try c.decodeIfPresent([Monitor].self, forKey: .monitors)
+        self.monitors = monitors ?? []
+        containsMonitorList = monitors != nil
         trafficInfos = try c.decodeIfPresent([TrafficInfo].self, forKey: .trafficInfos)
     }
 }
@@ -99,6 +103,15 @@ nonisolated struct LocationStop: Decodable {
 nonisolated struct Properties: Decodable {
     let title: String
     let attributes: Attributes
+    let name: String?
+
+    init(title: String, attributes: Attributes, name: String? = nil) {
+        self.title = title
+        self.attributes = attributes
+        self.name = name
+    }
+
+    var diva: Int? { name.flatMap { Int($0) } }
 }
 
 nonisolated struct Geometry: Decodable {

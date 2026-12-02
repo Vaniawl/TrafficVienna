@@ -1,5 +1,21 @@
 # Architectural Decisions
 
+## 2026-12-02 — Departure boards share station batches, not station alerts
+
+**Context:** Nearby and Favourites loaded sequentially per stop or route.
+The network layer already owned a cache, coalescing, and retries.
+
+**Decision:** Add a departure-only batch path on the existing actor. Split by
+returned DIVA, reuse overlapping work and short-lived snapshots, and keep
+station detail's alert-bearing cache separate. Treat omitted stations in a
+successful monitor response as empty, not failed. See
+[the ADR](../docs/adr/2026-12-02-departure-batches.md) for wire evidence and
+request timing.
+
+**Consequences:** No storage migration or new dependencies. Nearby shows the
+earliest distinct lines/directions, while detail and widgets retain their
+existing responsibilities.
+
 ## 2026-08-23 — Validation fails closed and project dependencies stay minimal
 
 **Context:** The standard test script treated Xcode's "no test bundles" result as

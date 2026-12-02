@@ -1,5 +1,24 @@
 # Journal
 
+## 2026-12-02 — Batched departure API and streamlined Nearby board
+
+- Started a focused worktree from current `origin/main` and integrated the
+  existing premium dashboard branch without modifying its checkout or draft PR.
+- Nearby now loads up to eight stops with one departure request; Favourites
+  shares per-stop work, and station details retain their own alert-bearing
+  requests. Live API checks confirmed repeated DIVA and allowed empty stations.
+- Replaced duplicate loading placeholders and repeated line badges with compact
+  boards ordered by the next distinct departures. Preserved localized walking,
+  no-departure, unavailable, and saved-data states.
+- Independent code review caught real empty-feed semantics and an unsafe
+  scene-restart change; corrected empty handling and kept the original root
+  polling ownership. Independent accessibility review led to a shorter large-text
+  walking summary with the full spoken label retained.
+- On Xcode 27.2 / iOS 27.0, `scripts/ci.sh` built app and widget and passed
+  126 unit/integration tests plus two UI smoke journeys. The smoke tests now
+  close a system search keyboard restored after back navigation before selecting
+  the next tab. Physical-device and App Store release checks were not run.
+
 ## 2026-10-01 — Provider methods and Markdown resource corrections
 
 - Guarded framework update repairs installed skill links and exposes relevant methods to

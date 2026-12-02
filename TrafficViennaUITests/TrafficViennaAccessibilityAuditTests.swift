@@ -39,6 +39,7 @@ final class TrafficViennaAccessibilityAuditTests: TrafficViennaUITestCase {
 
         app.navigationBars.buttons.firstMatch.tap()
         waitForIdentifier("search-screen")
+        dismissSearchForTabNavigation()
 
         selectTab(2, expecting: "stations-map", timeout: 20)
         try auditCurrentScreen(named: "map")

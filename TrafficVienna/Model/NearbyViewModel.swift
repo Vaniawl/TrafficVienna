@@ -1,13 +1,3 @@
-//
-//  NearbyViewModel.swift
-//  TrafficVienna
-//
-//  Coordinates the Nearby tab. Instead of each card firing its own request
-//  (which used to flood the API), this loads the nearby stations *sequentially*
-//  through the shared, throttled MonitorService, tracks a single "last updated"
-//  time and supports manual refresh.
-//
-
 import Foundation
 import CoreLocation
 import Observation
@@ -16,20 +6,24 @@ import Observation
 @Observable
 final class NearbyViewModel {
     struct Item: Identifiable {
+        enum Departures {
+            case notSupported
+            case loading
+            case unavailable
+            case loaded(rows: [StationDepartureGroup], updatedAt: Date, isStale: Bool)
+        }
+
         let station: Station
         let distance: Double
-        var lines: [Lines] = []
-        var failed: Bool = false
-        var updatedAt: Date? = nil
-        var isStale = false
+        var departures: Departures = .loading
 
         var id: Int { station.id }
         var walkMinutes: Int { max(1, Int((distance / walkingSpeed).rounded())) }
     }
 
     private(set) var items: [Item] = []
-    private(set) var isLoading = false      // first fill, nothing to show yet
-    private(set) var isRefreshing = false   // updating already-shown data
+    private(set) var isLoading = false
+    @ObservationIgnored private var loadGeneration = 0
 
     private let store: StationStoring
     private let location: LocationProviding
@@ -49,60 +43,88 @@ final class NearbyViewModel {
 
     var hasLocation: Bool { location.userLocation != nil }
 
-    // Rebuilds the nearby list from the current location, keeping already-loaded
-    // departures for stations that are still in range.
     private func rebuildList() {
         guard let location = location.userLocation else {
             items = []
             return
         }
-        let previous = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
+        let previous = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0.departures) })
         items = store.stations(near: location, radiusInMeters: radius)
             .map { (station: $0, distance: CLLocation(latitude: $0.lat, longitude: $0.lon).distance(from: location)) }
-            .sorted { $0.distance < $1.distance }
+            .sorted { ($0.distance, $0.station.id) < ($1.distance, $1.station.id) }
             .prefix(maxStations)
-            .map { pair in
-                Item(station: pair.station,
-                     distance: pair.distance,
-                     lines: previous[pair.station.id]?.lines ?? [],
-                     failed: false,
-                     updatedAt: previous[pair.station.id]?.updatedAt,
-                     isStale: previous[pair.station.id]?.isStale ?? false)
+            .map { station, distance in
+                Item(
+                    station: station,
+                    distance: distance,
+                    departures: station.diva == nil ? .notSupported : previous[station.id] ?? .loading
+                )
             }
     }
 
     func load(force: Bool = false) async {
+        guard !Task.isCancelled, !force || !isLoading else { return }
+        loadGeneration += 1
+        let generation = loadGeneration
         rebuildList()
-        guard !items.isEmpty else { return }
+        let divas = items.compactMap(\.station.diva)
+        isLoading = !divas.isEmpty
+        guard isLoading else { return }
+        defer {
+            if generation == loadGeneration { isLoading = false }
+        }
 
-        let firstFill = items.allSatisfy { $0.lines.isEmpty }
-        if firstFill { isLoading = true } else { isRefreshing = true }
-        defer { isLoading = false; isRefreshing = false }
-
-        // Sequential: each await naturally spaces requests for the API.
-        for item in items {
-            guard !Task.isCancelled else { return }
-            guard let diva = item.station.diva else { continue }
-            do {
-                let snapshot = try await service.monitorSnapshot(diva: diva, forceRefresh: force)
-                guard !Task.isCancelled else { return }
-                update(id: item.id) {
-                    $0.lines = snapshot.response.data.monitors.flatMap { $0.lines }
-                    $0.failed = false
-                    $0.updatedAt = snapshot.updatedAt
-                    $0.isStale = snapshot.isStale
-                }
-            } catch {
-                update(id: item.id) {
-                    $0.failed = true
-                    $0.isStale = !$0.lines.isEmpty
-                }
+        let snapshots = await service.departureSnapshots(divas: divas, forceRefresh: force)
+        guard generation == loadGeneration, !Task.isCancelled else { return }
+        let now = Date.now
+        items = items.map { item in
+            var item = item
+            guard let diva = item.station.diva else { return item }
+            if let snapshot = snapshots[diva] {
+                item.departures = .loaded(
+                    rows: Self.departureRows(from: snapshot, at: now),
+                    updatedAt: snapshot.updatedAt,
+                    isStale: snapshot.isStale
+                )
+            } else {
+                item.departures = .unavailable
             }
+            return item
         }
     }
 
-    private func update(id: Int, _ mutate: (inout Item) -> Void) {
-        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
-        mutate(&items[index])
+    static func departureRows(from snapshot: MonitorSnapshot, at now: Date) -> [StationDepartureGroup] {
+        let elapsed = max(0, Int(now.timeIntervalSince(snapshot.updatedAt) / 60))
+        var nextByRoute: [StationDepartureID: StationDepartureGroup] = [:]
+        for monitor in snapshot.response.data.monitors {
+            for line in monitor.lines {
+                for departure in line.departures.departure {
+                    let time = departure.departureTime
+                    let minutes: Int
+                    if let instant = DepartureClock.instant(realtime: time.timeReal, planned: time.timePlanned) {
+                        let remaining = instant.timeIntervalSince(now)
+                        guard remaining >= 0 else { continue }
+                        minutes = Int(ceil(remaining / 60))
+                    } else {
+                        guard time.countdown >= elapsed else { continue }
+                        minutes = time.countdown - elapsed
+                    }
+                    let row = StationDepartureGroup(
+                        line: line.name,
+                        destination: line.towards,
+                        minutes: [minutes],
+                        isLive: !snapshot.isStale && time.timeReal != nil
+                    )
+                    if let existing = nextByRoute[row.id],
+                       let previousMinutes = existing.minutes.first,
+                       previousMinutes < minutes || (previousMinutes == minutes && existing.isLive) { continue }
+                    nextByRoute[row.id] = row
+                }
+            }
+        }
+        return Array(nextByRoute.values.sorted {
+            ($0.minutes.first ?? .max, $0.line, $0.destination)
+                < ($1.minutes.first ?? .max, $1.line, $1.destination)
+        }.prefix(4))
     }
 }

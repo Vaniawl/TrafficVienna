@@ -19,9 +19,14 @@ final class TrafficViennaAppStoreScreenshotTests: TrafficViennaUITestCase {
         )
 
         waitForIdentifier("nearby-stations-header", timeout: 30)
-        waitForIdentifierToDisappear("nearby-loading-skeleton", timeout: 30)
+        waitForIdentifierToDisappear("nearby-departures-loading", timeout: 30)
         waitForLoadingToFinish()
         attachScreenshot(named: "01-nearby")
+
+        waitForIdentifier("nearby-station-1085621741").tap()
+        waitForIdentifier("station-detail-screen", timeout: 20)
+        app.navigationBars.buttons.firstMatch.tap()
+        waitForIdentifier("nearby-screen")
 
         selectTab(1, expecting: "search-screen")
 
@@ -36,6 +41,7 @@ final class TrafficViennaAppStoreScreenshotTests: TrafficViennaUITestCase {
 
         app.navigationBars.buttons.firstMatch.tap()
         waitForIdentifier("search-screen")
+        dismissSearchForTabNavigation()
 
         selectTab(2, expecting: "stations-map", timeout: 20)
         waitForMapTilesToRender()

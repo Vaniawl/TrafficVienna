@@ -160,6 +160,16 @@ class TrafficViennaUITestCase: XCTestCase {
         )
     }
 
+    /// On iOS 27, popping station detail can restore keyboard focus to Search.
+    /// The tab bar stays in the AX tree even when the keyboard covers it.
+    func dismissSearchForTabNavigation() {
+        let dismiss = app.navigationBars.buttons.matching(NSPredicate(
+            format: "label IN %@",
+            ["Close", "Cancel", "Schließen", "Abbrechen"]
+        )).firstMatch
+        if dismiss.exists && dismiss.isHittable { dismiss.tap() }
+    }
+
     func waitForIdentifierToDisappear(
         _ identifier: String,
         timeout: TimeInterval = 30,

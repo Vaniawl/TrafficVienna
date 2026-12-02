@@ -24,6 +24,7 @@ final class TrafficViennaAdaptiveLayoutTests: TrafficViennaUITestCase {
         if app.tabBars.firstMatch.exists {
             app.navigationBars.buttons.firstMatch.tap()
             waitForIdentifier("search-screen")
+            dismissSearchForTabNavigation()
 
             selectTab(2, expecting: "stations-map", timeout: 20)
             attachScreenshot(named: "adaptive-map")

@@ -158,15 +158,20 @@ final class TrafficViennaTests: XCTestCase {
         XCTAssertEqual(callCount, 1, "Second call should hit cache, not network")
     }
 
-    func testMonitorServiceForceRefreshBypassesCache() async throws {
+    func testMonitorServiceForceRefreshUsesShorterFairUseWindow() async throws {
         let mock = MockNetworkManager()
-        let service = MonitorService(network: mock, cacheTTL: 30)
+        let clock = TestMonitorScheduler()
+        let service = MonitorService(network: mock, cacheTTL: 30, scheduler: clock)
 
         _ = try await service.monitor(diva: 60201435)
         _ = try await service.monitor(diva: 60201435, forceRefresh: true)
-        let callCount = await mock.callCount
+        let callsBeforeCooldown = await mock.callCount
+        XCTAssertEqual(callsBeforeCooldown, 1)
+        await clock.advance(by: 15)
 
-        XCTAssertEqual(callCount, 2, "Force refresh should bypass cache")
+        _ = try await service.monitor(diva: 60201435, forceRefresh: true)
+        let callsAfterCooldown = await mock.callCount
+        XCTAssertEqual(callsAfterCooldown, 2)
     }
 
     func testMonitorServiceFallbackToStaleCacheOnNetworkError() async throws {
@@ -193,9 +198,9 @@ final class TrafficViennaTests: XCTestCase {
         XCTAssertEqual(callCount, 1)
     }
 
-    func testTrafficInfoListForceRefreshBypassesCache() async throws {
+    func testTrafficInfoListForceRefreshBypassesNormalCacheWindow() async throws {
         let mock = MockNetworkManager()
-        let service = MonitorService(network: mock, cacheTTL: 30)
+        let service = MonitorService(network: mock, cacheTTL: 30, minRefreshInterval: 0)
 
         _ = try await service.trafficInfoList()
         _ = try await service.trafficInfoList(forceRefresh: true)
@@ -218,7 +223,7 @@ final class TrafficViennaTests: XCTestCase {
 
     func testTrafficInfoListFallsBackToStaleCache() async throws {
         let mock = MockNetworkManager()
-        let service = MonitorService(network: mock, cacheTTL: 0, minInterval: 0)
+        let service = MonitorService(network: mock, cacheTTL: 0, minInterval: 0, minRefreshInterval: 0)
 
         let current = try await service.trafficInfoSnapshot()
         await mock.setShouldFail(true)
@@ -256,7 +261,8 @@ final class TrafficViennaTests: XCTestCase {
             cacheTTL: 0,
             minInterval: 0,
             maxRetries: 2,
-            scheduler: scheduler
+            scheduler: scheduler,
+            rateLimitDelay: 0.8
         )
 
         _ = try await service.monitor(diva: 1, forceRefresh: true)
@@ -267,6 +273,23 @@ final class TrafficViennaTests: XCTestCase {
         XCTAssertEqual(sleeps.first ?? .nan, 0.8, accuracy: 0.000_001)
         XCTAssertEqual(sleeps.last ?? .nan, 1.6, accuracy: 0.000_001)
         XCTAssertEqual(callCount, 3)
+    }
+
+    func testExhaustedRateLimitDelaysTheNextEndpoint() async throws {
+        let clock = TestMonitorScheduler()
+        let network = RateLimitedNetworkManager(failuresBeforeSuccess: 1)
+        let service = MonitorService(network: network, minInterval: 0, maxRetries: 0, scheduler: clock)
+
+        do {
+            _ = try await service.monitorSnapshot(diva: 1)
+            XCTFail("The first request should exhaust its rate-limit budget")
+        } catch MonitorApiError.rateLimited {}
+
+        _ = try await service.trafficInfoSnapshot()
+        let waits = await clock.sleeps
+        let requestCount = await network.callCount
+        XCTAssertEqual(waits, [15])
+        XCTAssertEqual(requestCount, 2)
     }
 
     func testTrafficInfoDecodesFeedCategory() async throws {
@@ -492,6 +515,13 @@ private actor MockNetworkManager: NetworkManaging {
         return mockResponse()
     }
 
+    func fetchDepartureBatch(divas: [Int]) async throws -> MonitorResponse {
+        callCount += 1
+        try await waitIfNeeded()
+        if shouldFail { throw URLError(.notConnectedToInternet) }
+        return mockResponse()
+    }
+
     private func waitIfNeeded() async throws {
         guard delay != .zero else { return }
         try await Task.sleep(for: delay)
@@ -518,6 +548,10 @@ private actor TestMonitorScheduler: MonitorScheduling {
         current
     }
 
+    func advance(by seconds: TimeInterval) {
+        current = current.addingTimeInterval(seconds)
+    }
+
     func sleep(for duration: Duration) async throws {
         try Task.checkCancellation()
         let components = duration.components
@@ -541,6 +575,10 @@ private actor RateLimitedNetworkManager: NetworkManaging {
     }
 
     func fetchTrafficInfoList() async throws -> MonitorResponse {
+        try response()
+    }
+
+    func fetchDepartureBatch(divas: [Int]) async throws -> MonitorResponse {
         try response()
     }
 

@@ -17,6 +17,8 @@ final class TrafficViennaSmokeTests: TrafficViennaUITestCase {
         launchApp()
 
         waitForIdentifier("nearby-screen")
+        waitForIdentifier("service-status-card").tap()
+        waitForIdentifier("alerts-screen")
 
         selectTab(1, expecting: "search-screen")
 
@@ -29,6 +31,7 @@ final class TrafficViennaSmokeTests: TrafficViennaUITestCase {
 
         app.navigationBars.buttons.firstMatch.tap()
         waitForIdentifier("search-screen")
+        dismissSearchForTabNavigation()
 
         selectTab(2, expecting: "stations-map")
 

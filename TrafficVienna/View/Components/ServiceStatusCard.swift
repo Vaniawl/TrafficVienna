@@ -9,7 +9,9 @@ struct ServiceStatusCard: View {
         Button(action: action) {
             content
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(Spacing.md)
+                .padding(.horizontal, Spacing.md)
+                .padding(.vertical, Spacing.sm)
+                .frame(minHeight: 44)
                 .premiumSurface()
                 .contentShape(.rect(cornerRadius: CornerRadius.lg))
         }
@@ -45,10 +47,6 @@ struct ServiceStatusCard: View {
 
     private var statusDetails: some View {
         VStack(alignment: .leading, spacing: Spacing.xs) {
-            Text("Service status")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(DesignColor.primaryText)
-
             Text(statusMessage)
                 .font(.body.weight(.semibold))
                 .foregroundStyle(DesignColor.primaryText)
@@ -57,7 +55,7 @@ struct ServiceStatusCard: View {
             if status.isSaved {
                 Label("Saved data", systemImage: "clock.badge.exclamationmark")
                     .font(.footnote)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(DesignColor.warning)
             }
         }
     }
@@ -71,20 +69,15 @@ struct ServiceStatusCard: View {
 
     @ViewBuilder
     private var statusIcon: some View {
-        ZStack {
-            Circle()
-                .fill(statusColor.opacity(0.12))
-
+        Group {
             if status == .loading {
-                ProgressView()
-                    .controlSize(.small)
+                ProgressView().controlSize(.small)
             } else {
                 Image(systemName: statusSymbol)
-                    .font(.system(size: 18, weight: .semibold))
+                    .font(.body.weight(.semibold))
                     .foregroundStyle(statusColor)
             }
         }
-        .frame(width: 44, height: 44)
         .accessibilityHidden(true)
     }
 

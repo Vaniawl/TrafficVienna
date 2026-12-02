@@ -56,33 +56,35 @@ final class FavoritesListViewModel {
 
     func loadFavorites(forceRefresh: Bool = false) async {
         guard !isLoading else { return }
-        let routes = favoritesRepo.getAll().sorted()
-        guard !routes.isEmpty else {
-            items = []
+        isLoading = true
+        defer { isLoading = false }
+
+        // If a favourite changes during a fetch, re-read before publishing so the
+        // old result cannot resurrect a removed route (including in the widget).
+        var shouldForce = forceRefresh
+        while !Task.isCancelled {
+            let routes = favoritesRepo.getAll().sorted()
+            let divas = routes.compactMap { Int($0.diva) }
+            let snapshots = await service.departureSnapshots(divas: divas, forceRefresh: shouldForce)
+            shouldForce = false
+            guard !Task.isCancelled else { return }
+            guard Set(routes) == Set(favoritesRepo.getAll()) else { continue }
+
+            items = routes.map { route in
+                makeItem(for: route, snapshot: Int(route.diva).flatMap { snapshots[$0] })
+            }
             updateFeaturedDeparture()
             syncWidget()
             return
         }
-
-        isLoading = true
-        defer { isLoading = false }
-
-        var result: [FavoriteWithDeparture] = []
-        for route in routes {
-            guard !Task.isCancelled else { return }
-            result.append(await loadItem(for: route, forceRefresh: forceRefresh))
-        }
-        guard !Task.isCancelled else { return }
-        items = result
-        updateFeaturedDeparture()
-        syncWidget()
     }
 
     func refresh(_ route: FavoriteRoute) async {
-        let updated = await loadItem(for: route, forceRefresh: true)
-        guard !Task.isCancelled else { return }
+        guard !isLoading, let diva = Int(route.diva) else { return }
+        let snapshots = await service.departureSnapshots(divas: [diva], forceRefresh: true)
+        guard !Task.isCancelled, !isLoading else { return }
         guard let index = items.firstIndex(where: { $0.route == route }) else { return }
-        items[index] = updated
+        items[index] = makeItem(for: route, snapshot: snapshots[diva])
         updateFeaturedDeparture()
         syncWidget()
     }
@@ -94,47 +96,40 @@ final class FavoritesListViewModel {
         syncWidget()
     }
 
-    private func loadItem(
-        for favorite: FavoriteRoute,
-        forceRefresh: Bool
-    ) async -> FavoriteWithDeparture {
-        guard let diva = Int(favorite.diva) else {
+    private func makeItem(for favorite: FavoriteRoute, snapshot: MonitorSnapshot?) -> FavoriteWithDeparture {
+        guard let snapshot,
+              let platform = snapshot.response.data.monitors.first(where: { monitor in
+                  monitor.lines.contains { matches($0, favorite: favorite) }
+              }),
+              let line = platform.lines.first(where: { matches($0, favorite: favorite) })
+        else {
             return unavailableItem(for: favorite)
         }
 
-        do {
-            let snapshot = try await service.monitorSnapshot(diva: diva, forceRefresh: forceRefresh)
-            guard let line = snapshot.response.data.monitors
-                .flatMap(\.lines)
-                .first(where: {
-                    RouteMatching.matches(
-                        lineName: $0.name,
-                        towards: $0.towards,
-                        favoriteLine: favorite.lineName,
-                        favoriteDestination: favorite.destination
-                    )
-                }) else {
-                return unavailableItem(for: favorite)
-            }
-
-            let departures = line.departures.departure.prefix(7).map { departure in
-                let time = departure.departureTime
-                return DepartureInfo(
-                    countdown: time.countdown,
-                    planned: time.timePlanned ?? "",
-                    real: time.timeReal,
-                    isRealtime: time.timeReal != nil
-                )
-            }
-            return FavoriteWithDeparture(
-                route: favorite,
-                stopName: snapshot.response.data.monitors.first?.locationStop.properties.title ?? "",
-                departures: departures,
-                state: snapshot.isStale ? .cached : .available
+        let departures = line.departures.departure.prefix(7).map { departure in
+            let time = departure.departureTime
+            return DepartureInfo(
+                countdown: time.countdown,
+                planned: time.timePlanned ?? "",
+                real: time.timeReal,
+                isRealtime: time.timeReal != nil
             )
-        } catch {
-            return unavailableItem(for: favorite)
         }
+        return FavoriteWithDeparture(
+            route: favorite,
+            stopName: platform.locationStop.properties.title,
+            departures: departures,
+            state: snapshot.isStale ? .cached : .available
+        )
+    }
+
+    private func matches(_ line: Lines, favorite: FavoriteRoute) -> Bool {
+        RouteMatching.matches(
+            lineName: line.name,
+            towards: line.towards,
+            favoriteLine: favorite.lineName,
+            favoriteDestination: favorite.destination
+        )
     }
 
     private func unavailableItem(for route: FavoriteRoute) -> FavoriteWithDeparture {

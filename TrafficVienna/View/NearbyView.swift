@@ -1,12 +1,3 @@
-//
-//  NearbyView.swift
-//  TrafficVienna
-//
-//  "Nearby" tab: stations around the user, each shown as a card with its next
-//  departures. Loading is coordinated by NearbyViewModel (sequential, shared
-//  "last updated", manual refresh) to stay within the API limit.
-//
-
 import SwiftUI
 import CoreLocation
 import MapKit
@@ -16,6 +7,7 @@ struct NearbyView: View {
     @ObservedObject private var locationManager: LocationManager
     @Bindable private var favoritesViewModel: FavoritesListViewModel
     @Bindable private var disruptionsViewModel: DisruptionsViewModel
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -47,19 +39,20 @@ struct NearbyView: View {
                     Button {
                         Task { await vm.load(force: true) }
                     } label: {
-                        if vm.isRefreshing {
+                        if vm.isLoading {
                             ProgressView().controlSize(.small)
                                 .accessibilityLabel("Refreshing departures")
                         } else {
                             Image(systemName: "arrow.clockwise")
                         }
                     }
-                    .disabled(vm.isRefreshing)
+                    .disabled(vm.isLoading)
                     .accessibilityLabel("Refresh departures")
                 }
             }
         }
         .task(id: refreshContext) {
+            guard scenePhase == .active else { return }
             await vm.load(force: false)
             guard vm.hasLocation, !vm.items.isEmpty else { return }
 
@@ -78,7 +71,7 @@ struct NearbyView: View {
 
     private var stationList: some View {
         ScrollView {
-            LazyVStack(spacing: Spacing.lg) {
+            LazyVStack(spacing: Spacing.md) {
                 if let featuredDeparture = favoritesViewModel.featuredDeparture {
                     FavoriteNextDepartureCard(
                         item: featuredDeparture,
@@ -142,24 +135,14 @@ struct NearbyView: View {
                 case .stations:
                     nearbyStationsHeader
 
-                    if vm.isLoading {
-                        skeletonView
-                    }
-
                     ForEach(vm.items) { item in
                         NavigationLink {
                             StationDetailView(station: item.station)
                         } label: {
-                            StationCardView(
-                                station: item.station,
-                                distance: item.distance,
-                                lines: item.lines,
-                                failed: item.failed,
-                                updatedAt: item.updatedAt,
-                                isStale: item.isStale
-                            )
+                            StationCardView(item: item)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityIdentifier("nearby-station-\(item.id)")
                         .contextMenu {
                             let station = item.station
                             let isFav = favoritesViewModel.containsStation(id: station.id)
@@ -199,23 +182,12 @@ struct NearbyView: View {
     }
 
     private var nearbyStationsHeader: some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text("Nearby stations")
-                .font(.title3)
-                .bold()
-                .foregroundStyle(DesignColor.primaryText)
-
-            Spacer()
-
-            Text(vm.items.count, format: .number)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(DesignColor.accentText)
-                .padding(.horizontal, Spacing.sm)
-                .padding(.vertical, Spacing.xxs)
-                .background(DesignColor.brand.opacity(0.12), in: Capsule())
-        }
-        .accessibilityIdentifier("nearby-stations-header")
-        .accessibilityElement(children: .combine)
+        Text("Nearby stations")
+            .font(.title3.bold())
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .foregroundStyle(DesignColor.primaryText)
+            .accessibilityIdentifier("nearby-stations-header")
+            .accessibilityAddTraits(.isHeader)
     }
 
     private var dashboardState: NearbyDashboardState {
@@ -229,6 +201,7 @@ struct NearbyView: View {
     private var refreshContext: NearbyRefreshContext {
         let coordinate = locationManager.userLocation?.coordinate
         return NearbyRefreshContext(
+            isActive: scenePhase == .active,
             authorization: locationManager.authorizationStatus.rawValue,
             latitudeBucket: coordinate.map { Int(($0.latitude * 1_000).rounded()) },
             longitudeBucket: coordinate.map { Int(($0.longitude * 1_000).rounded()) }
@@ -256,29 +229,10 @@ struct NearbyView: View {
         Task { await vm.load(force: true) }
     }
 
-    private var skeletonView: some View {
-        VStack(spacing: Spacing.sm) {
-            ForEach(0..<3, id: \.self) { index in
-                StationCardView(
-                    station: Station(id: index, diva: 60201435, name: "Loading station",
-                                     lat: 48.200832, lon: 16.369505),
-                    distance: Double(index * 100),
-                    lines: [],
-                    failed: false,
-                    updatedAt: nil,
-                    isStale: false
-                )
-            }
-        }
-        .redacted(reason: .placeholder)
-        .shimmer()
-        .accessibilityIdentifier("nearby-loading-skeleton")
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Loading stations")
-    }
 }
 
 private struct NearbyRefreshContext: Equatable {
+    let isActive: Bool
     let authorization: Int32
     let latitudeBucket: Int?
     let longitudeBucket: Int?

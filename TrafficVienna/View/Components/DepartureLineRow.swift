@@ -299,7 +299,7 @@ struct DepartureLineRow: View {
 
     private func statusColor(_ status: CatchStatus?) -> Color {
         switch status {
-        case .comfortable: return .green
+        case .comfortable: return DesignColor.success
         case .hurry:       return DesignColor.warning
         case .missed:      return DesignColor.secondaryText
         case nil:          return DesignColor.secondaryText

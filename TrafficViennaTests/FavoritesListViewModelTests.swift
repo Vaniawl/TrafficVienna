@@ -36,6 +36,19 @@ final class FavoritesListViewModelTests: XCTestCase {
         XCTAssertTrue(viewModel.items.allSatisfy { $0.state == .available })
     }
 
+    func testSavedRoutesAtTheSameStationShareOneDepartureSnapshot() async {
+        let routes = StubFavoritesRepository(routes: [route("U4", "Heiligenstadt"), route("U1", "Leopoldau")])
+        let monitor = StubMonitorProvider(result: .success(response(countdown: 5)))
+        let viewModel = makeViewModel(service: monitor, favoritesRepo: routes)
+
+        await viewModel.loadFavorites(forceRefresh: true)
+
+        let refreshes = await monitor.forceRefreshValues
+        XCTAssertEqual(refreshes, [true])
+        XCTAssertEqual(viewModel.items.count, 2)
+        XCTAssertTrue(viewModel.items.allSatisfy { $0.state == .available })
+    }
+
     func testFailedRouteRemainsVisibleAndIsExcludedFromWidget() async {
         let routes = StubFavoritesRepository(routes: [route("U1", "Leopoldau")])
         let widget = StubWidgetSync()
@@ -136,13 +149,13 @@ final class FavoritesListViewModelTests: XCTestCase {
 
     private func makeViewModel(
         service: StubMonitorProvider? = nil,
-        favoritesRepo: StubFavoritesRepository = StubFavoritesRepository(),
-        stationsRepo: StubFavoriteStationsRepository = StubFavoriteStationsRepository()
+        favoritesRepo: StubFavoritesRepository? = nil,
+        stationsRepo: StubFavoriteStationsRepository? = nil
     ) -> FavoritesListViewModel {
         FavoritesListViewModel(
             service: service ?? StubMonitorProvider(result: .success(response(countdown: 5))),
-            favoritesRepo: favoritesRepo,
-            stationsRepo: stationsRepo,
+            favoritesRepo: favoritesRepo ?? StubFavoritesRepository(),
+            stationsRepo: stationsRepo ?? StubFavoriteStationsRepository(),
             widgetSync: StubWidgetSync()
         )
     }
