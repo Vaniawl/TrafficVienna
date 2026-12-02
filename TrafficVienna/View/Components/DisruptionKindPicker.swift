@@ -59,9 +59,9 @@ struct DisruptionKindPicker: View {
             kindLabel(kind)
                 .font(.subheadline)
                 .fontWeight(selection == kind ? .semibold : .regular)
-                .multilineTextAlignment(.center)
+                .multilineTextAlignment(dynamicTypeSize.isAccessibilitySize ? .leading : .center)
                 .lineLimit(nil)
-                .padding(.horizontal, dynamicTypeSize.isAccessibilitySize ? Spacing.lg : Spacing.md)
+                .padding(.horizontal, Spacing.md)
                 .padding(.vertical, dynamicTypeSize.isAccessibilitySize ? Spacing.sm : Spacing.none)
                 .frame(maxWidth: .infinity, minHeight: 44)
                 .foregroundStyle(
@@ -86,16 +86,9 @@ struct DisruptionKindPicker: View {
     @ViewBuilder
     private func kindLabel(_ kind: DisruptionKind) -> some View {
         if dynamicTypeSize.isAccessibilitySize {
-            HStack(spacing: Spacing.md) {
-                Image(systemName: kind.symbol)
-                    .frame(width: 44)
-                    .accessibilityHidden(true)
-
-                Text(kind.title)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .layoutPriority(1)
-            }
+            Text(kind.title)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
         } else {
             Label(kind.title, systemImage: kind.symbol)
         }
