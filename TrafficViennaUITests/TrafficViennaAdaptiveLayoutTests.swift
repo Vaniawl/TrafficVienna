@@ -54,7 +54,11 @@ final class TrafficViennaAdaptiveLayoutTests: TrafficViennaUITestCase {
         for label in ["Service", "Accessibility", "Stop changes"] {
             let button = app.buttons[label].firstMatch
             XCTAssertTrue(button.waitForExistence(timeout: 10), "Missing full filter label: \(label)")
+            bringIntoView(button)
+            assertInsideWindow(button)
             XCTAssertGreaterThanOrEqual(button.frame.height, 44)
+            button.tap()
+            XCTAssertTrue(button.isSelected, "Expected \(label) to become selected")
         }
         attachScreenshot(named: "adaptive-alerts")
     }

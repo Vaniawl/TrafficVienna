@@ -22,11 +22,18 @@ struct DisruptionsView: View {
                 }
 
             case .loaded where viewModel.infos.isEmpty:
-                ContentUnavailableView(
-                    "All clear",
-                    systemImage: "checkmark.circle.fill",
-                    description: Text("All lines are running normally.")
-                )
+                ContentUnavailableView {
+                    Label(
+                        "No alerts",
+                        systemImage: viewModel.isShowingSavedData
+                            ? "clock.badge.exclamationmark"
+                            : "checkmark.circle.fill"
+                    )
+                } description: {
+                    if viewModel.isShowingSavedData {
+                        Text("Showing saved data from the last successful update.")
+                    }
+                }
 
             case .loaded:
                 DisruptionsList(viewModel: viewModel)

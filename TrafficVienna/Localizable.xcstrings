@@ -808,6 +808,16 @@
         }
       }
     },
+    "No alerts": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keine Meldungen"
+          }
+        }
+      }
+    },
     "No alerts in this category": {
       "localizations": {
         "de": {
@@ -934,6 +944,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Keine Haltestellen in diesem Gebiet"
+          }
+        }
+      }
+    },
+    "No service alerts": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keine Störungsmeldungen"
           }
         }
       }

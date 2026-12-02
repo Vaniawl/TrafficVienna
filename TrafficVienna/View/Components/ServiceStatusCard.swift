@@ -22,25 +22,14 @@ struct ServiceStatusCard: View {
         .accessibilityInputLabels([Text("Service status"), Text("Alerts")])
     }
 
-    @ViewBuilder
     private var content: some View {
-        if dynamicTypeSize.isAccessibilitySize {
-            VStack(alignment: .leading, spacing: Spacing.sm) {
-                HStack {
-                    statusIcon
-                    Spacer(minLength: Spacing.sm)
-                    disclosureIndicator
-                }
-
-                statusDetails
-            }
-        } else {
-            HStack(spacing: Spacing.sm) {
+        HStack(spacing: Spacing.sm) {
+            if !dynamicTypeSize.isAccessibilitySize {
                 statusIcon
-                statusDetails
-                Spacer(minLength: Spacing.xs)
-                disclosureIndicator
             }
+            statusDetails
+                .frame(maxWidth: .infinity, alignment: .leading)
+            disclosureIndicator
         }
     }
 
@@ -62,7 +51,7 @@ struct ServiceStatusCard: View {
     private var disclosureIndicator: some View {
         Image(systemName: "chevron.right")
             .font(.system(size: 14, weight: .semibold))
-            .foregroundStyle(.tertiary)
+            .foregroundStyle(DesignColor.secondaryText)
             .accessibilityHidden(true)
     }
 
@@ -85,7 +74,7 @@ struct ServiceStatusCard: View {
         case .loading:
             String(localized: "Checking service status…")
         case .allClear:
-            String(localized: "All lines are running normally.")
+            String(localized: "No service alerts")
         case .alerts(let count, _):
             String(localized: "Service alerts: \(count)")
         case .unavailable:

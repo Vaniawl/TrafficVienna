@@ -1,5 +1,18 @@
 # Journal
 
+## 2026-12-02 — Large-text Nearby polish and saved alert recovery
+
+- Give Nearby station titles the full card width at accessibility text sizes.
+  Keep a small disclosure arrow beside the walking time and remove the extra
+  status-icon row on the service card.
+- Describe an empty feed as no alerts. Preserve a fetched empty snapshot during
+  refresh attempts, identify saved results when refresh fails, and clear the
+  notice after recovery. Cover the empty-failure-recovery sequence in XCTest.
+- Exercise all three Alerts category buttons in the maximum-text layout check.
+  The additional iOS 27 accessibility audit reproduced Dynamic Type and contrast
+  diagnostics. Testing opaque navigation styling did not clear the diagnostics,
+  so it was removed. Manual VoiceOver traversal was not performed.
+
 ## 2026-12-02 — Batched departure API and streamlined Nearby board
 
 - Started a focused worktree from current `origin/main` and integrated the

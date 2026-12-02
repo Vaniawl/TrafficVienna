@@ -3,6 +3,7 @@ import SwiftUI
 /// A compact departure board. The whole surface opens the full station timetable.
 struct StationCardView: View {
     let item: NearbyViewModel.Item
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         VStack(alignment: .leading, spacing: Spacing.xs) {
@@ -29,21 +30,43 @@ struct StationCardView: View {
                     .foregroundStyle(DesignColor.primaryText)
                     .accessibilityAddTraits(.isHeader)
 
-                Label(walkText, systemImage: "figure.walk")
-                    .font(.subheadline)
-                    .foregroundStyle(DesignColor.secondaryText)
-                    .accessibilityLabel(walkTextForAccessibility)
+                HStack(spacing: Spacing.sm) {
+                    walkingDistance
+                        .font(.subheadline)
+                        .foregroundStyle(DesignColor.secondaryText)
+                        .accessibilityLabel(walkTextForAccessibility)
+
+                    if dynamicTypeSize.isAccessibilitySize {
+                        Spacer(minLength: 0)
+                        disclosureIndicator
+                    }
+                }
             }
             .fixedSize(horizontal: false, vertical: true)
 
-            Spacer(minLength: 0)
+            if !dynamicTypeSize.isAccessibilitySize {
+                Spacer(minLength: 0)
 
-            Image(systemName: "chevron.right")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(DesignColor.secondaryText)
-                .accessibilityHidden(true)
+                disclosureIndicator
+            }
         }
         .accessibilityElement(children: .combine)
+    }
+
+    private var disclosureIndicator: some View {
+        Image(systemName: "chevron.right")
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(DesignColor.secondaryText)
+            .accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private var walkingDistance: some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            Text(walkText)
+        } else {
+            Label(walkText, systemImage: "figure.walk")
+        }
     }
 
     @ViewBuilder
