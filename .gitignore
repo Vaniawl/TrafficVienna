@@ -36,3 +36,8 @@ agent-framework/runs/
 .kimi-code/local.toml
 .env
 *.bak-pre-framework
+# Node-based local tooling
+node_modules/
+
+# Superdesign temporary component templates
+.superdesign/tmp/
