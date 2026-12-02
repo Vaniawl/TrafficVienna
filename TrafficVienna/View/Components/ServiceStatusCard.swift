@@ -3,67 +3,69 @@ import SwiftUI
 struct ServiceStatusCard: View {
     let status: ServiceDashboardStatus
     let action: () -> Void
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: Spacing.md) {
-                statusIcon
-
-                VStack(alignment: .leading, spacing: Spacing.xs) {
-                    Text("Service status")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-
-                    Text(statusMessage)
-                        .font(.headline)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    if status.isSaved {
-                        Label("Saved data", systemImage: "clock.badge.exclamationmark")
-                            .font(.footnote)
-                            .foregroundStyle(.orange)
-                    }
-                }
-
-                Spacer(minLength: Spacing.xs)
-
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(.tertiary)
-                    .accessibilityHidden(true)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(Spacing.md)
-            .background(DesignColor.cardBackground, in: .rect(cornerRadius: CornerRadius.lg))
-            .overlay {
-                RoundedRectangle(cornerRadius: CornerRadius.lg)
-                    .stroke(DesignColor.border, lineWidth: 1)
-            }
-            .contentShape(.rect(cornerRadius: CornerRadius.lg))
+            content
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, Spacing.md)
+                .padding(.vertical, Spacing.sm)
+                .frame(minHeight: 44)
+                .premiumSurface()
+                .contentShape(.rect(cornerRadius: CornerRadius.lg))
         }
         .buttonStyle(.plain)
-        .accessibilityElement(children: .ignore)
+        .accessibilityIdentifier("service-status-card")
         .accessibilityLabel(Text(accessibilityLabel))
         .accessibilityHint(Text("Opens alerts"))
         .accessibilityInputLabels([Text("Service status"), Text("Alerts")])
     }
 
+    private var content: some View {
+        HStack(spacing: Spacing.sm) {
+            if !dynamicTypeSize.isAccessibilitySize {
+                statusIcon
+            }
+            statusDetails
+                .frame(maxWidth: .infinity, alignment: .leading)
+            disclosureIndicator
+        }
+    }
+
+    private var statusDetails: some View {
+        VStack(alignment: .leading, spacing: Spacing.xs) {
+            Text(statusMessage)
+                .font(.body.weight(.semibold))
+                .foregroundStyle(DesignColor.primaryText)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if status.isSaved {
+                Label("Saved data", systemImage: "clock.badge.exclamationmark")
+                    .font(.footnote)
+                    .foregroundStyle(DesignColor.warning)
+            }
+        }
+    }
+
+    private var disclosureIndicator: some View {
+        Image(systemName: "chevron.right")
+            .font(.system(size: 14, weight: .semibold))
+            .foregroundStyle(DesignColor.secondaryText)
+            .accessibilityHidden(true)
+    }
+
     @ViewBuilder
     private var statusIcon: some View {
-        ZStack {
-            Circle()
-                .fill(statusColor.opacity(0.12))
-
+        Group {
             if status == .loading {
-                ProgressView()
-                    .controlSize(.small)
+                ProgressView().controlSize(.small)
             } else {
                 Image(systemName: statusSymbol)
-                    .font(.system(size: 18, weight: .semibold))
+                    .font(.body.weight(.semibold))
                     .foregroundStyle(statusColor)
             }
         }
-        .frame(width: 44, height: 44)
         .accessibilityHidden(true)
     }
 
@@ -72,7 +74,7 @@ struct ServiceStatusCard: View {
         case .loading:
             String(localized: "Checking service status…")
         case .allClear:
-            String(localized: "All lines are running normally.")
+            String(localized: "No service alerts")
         case .alerts(let count, _):
             String(localized: "Service alerts: \(count)")
         case .unavailable:

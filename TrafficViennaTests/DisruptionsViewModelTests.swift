@@ -113,6 +113,26 @@ final class DisruptionsViewModelTests: XCTestCase {
         XCTAssertEqual(viewModel.dashboardStatus, .alerts(count: 1, isSaved: true))
     }
 
+    func testRefreshFailureKeepsAnEmptySuccessfulSnapshotUntilRecovery() async {
+        let provider = StubTrafficInfoProvider(result: .success([]))
+        let viewModel = DisruptionsViewModel(service: provider)
+        await viewModel.load()
+
+        await provider.setResult(.failure(TestError.unavailable))
+        await viewModel.load(force: true)
+
+        XCTAssertEqual(viewModel.state, .loaded)
+        XCTAssertTrue(viewModel.infos.isEmpty)
+        XCTAssertEqual(viewModel.dashboardStatus, .allClear(isSaved: true))
+        XCTAssertNotNil(viewModel.refreshErrorMessage)
+
+        await provider.setResult(.success([]))
+        await viewModel.load(force: true)
+
+        XCTAssertEqual(viewModel.dashboardStatus, .allClear(isSaved: false))
+        XCTAssertNil(viewModel.refreshErrorMessage)
+    }
+
     func testStaleSnapshotShowsSavedDataNotice() async {
         let viewModel = DisruptionsViewModel(
             service: StubTrafficInfoProvider(result: .success([serviceInfo]), isStale: true)

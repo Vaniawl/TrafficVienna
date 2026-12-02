@@ -18,13 +18,18 @@ enum DepartureClock {
 
     private nonisolated(unsafe) static let standardFormatter = ISO8601DateFormatter()
 
-    // Minutes from now until departure, preferring the real-time instant.
-    // Falls back to `fallback` when no timestamp can be parsed (e.g. mock data).
-    static func liveMinutes(realtime: String?, planned: String?, fallback: Int) -> Int {
-        guard let raw = realtime ?? planned else { return fallback }
-        guard let date = fractionalFormatter.date(from: raw) ?? standardFormatter.date(from: raw) else {
-            return fallback
+    static func instant(realtime: String?, planned: String?) -> Date? {
+        for raw in [realtime, planned].compactMap({ $0 }) {
+            if let date = fractionalFormatter.date(from: raw) ?? standardFormatter.date(from: raw) {
+                return date
+            }
         }
+        return nil
+    }
+
+    // Minutes from now until departure, preferring the real-time instant.
+    static func liveMinutes(realtime: String?, planned: String?, fallback: Int) -> Int {
+        guard let date = instant(realtime: realtime, planned: planned) else { return fallback }
         return max(0, Int(ceil(date.timeIntervalSinceNow / 60)))
     }
 }

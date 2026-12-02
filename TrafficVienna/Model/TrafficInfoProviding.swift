@@ -1,6 +1,6 @@
 import Foundation
 
-protocol TrafficInfoProviding: Sendable {
+nonisolated protocol TrafficInfoProviding: Sendable {
     func trafficInfoList(forceRefresh: Bool) async throws -> [TrafficInfo]
     func trafficInfoSnapshot(forceRefresh: Bool) async throws -> TrafficInfoSnapshot
 }

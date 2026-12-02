@@ -1,27 +1,9 @@
-//
-//  StationCardView.swift
-//  TrafficVienna
-//
-//  Presentational station card for the Nearby tab: name + walking time in the
-//  header, then the next departures per line. Data is provided by NearbyViewModel.
-//
-
 import SwiftUI
 
+/// A compact departure board. The whole surface opens the full station timetable.
 struct StationCardView: View {
-    let station: Station
-    var distance: Double?
-    var lines: [Lines] = []
-    var failed: Bool = false
-    var updatedAt: Date? = nil
-    var isStale = false
-
-    private let maxLines = 4
-
-    private var walkMinutes: Int? {
-        guard let distance else { return nil }
-        return max(1, Int((distance / walkingSpeed).rounded()))
-    }
+    let item: NearbyViewModel.Item
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         VStack(alignment: .leading, spacing: Spacing.xs) {
@@ -30,159 +12,122 @@ struct StationCardView: View {
         }
         .padding(Spacing.md)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(DesignColor.cardBackground,
-                    in: RoundedRectangle(cornerRadius: CornerRadius.lg))
-        .shadow(color: Shadow.md.color,
-                radius: Shadow.md.radius,
-                x: Shadow.md.x,
-                y: Shadow.md.y)
+        .background(DesignColor.cardBackground, in: .rect(cornerRadius: CornerRadius.lg))
+        .overlay {
+            RoundedRectangle(cornerRadius: CornerRadius.lg)
+                .strokeBorder(DesignColor.border)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
         .contentShape(.rect(cornerRadius: CornerRadius.lg))
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(stationAccessibilityLabel)
     }
 
     private var header: some View {
         HStack(alignment: .top, spacing: Spacing.sm) {
             VStack(alignment: .leading, spacing: Spacing.xxs) {
-                Text(station.name)
+                Text(item.station.name)
                     .font(.headline)
+                    .foregroundStyle(DesignColor.primaryText)
                     .accessibilityAddTraits(.isHeader)
-                if !lines.isEmpty {
-                    let unique = Set(lines.map(\.name)).sorted()
-                    HStack(spacing: Spacing.xxs) {
-                        ForEach(unique, id: \.self) { name in
-                            LineBadge(line: name, size: .small)
-                                .accessibilityLabel("Line \(name)")
-                        }
+
+                HStack(spacing: Spacing.sm) {
+                    walkingDistance
+                        .font(.subheadline)
+                        .foregroundStyle(DesignColor.secondaryText)
+                        .accessibilityLabel(walkTextForAccessibility)
+
+                    if dynamicTypeSize.isAccessibilitySize {
+                        Spacer(minLength: 0)
+                        disclosureIndicator
                     }
                 }
             }
-            Spacer()
-            VStack(alignment: .trailing, spacing: Spacing.xxs) {
-                if let distance {
-                    Label(walkText(distance), systemImage: "figure.walk")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .accessibilityLabel("Walking distance")
-                }
-                if let updatedAt {
-                    if isStale {
-                        Label("Saved data", systemImage: "clock.badge.exclamationmark")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                            .accessibilityLabel("Saved data from \(RelativeTime.updated(since: updatedAt))")
-                    } else {
-                        Text(updatedText(updatedAt))
-                            .font(.caption)
-                            .foregroundStyle(.tertiary)
-                            .accessibilityLabel("Updated \(RelativeTime.updated(since: updatedAt))")
-                    }
-                }
+            .fixedSize(horizontal: false, vertical: true)
+
+            if !dynamicTypeSize.isAccessibilitySize {
+                Spacer(minLength: 0)
+
+                disclosureIndicator
             }
         }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Station \(station.name), \(walkTextForAccessibility)")
+        .accessibilityElement(children: .combine)
+    }
+
+    private var disclosureIndicator: some View {
+        Image(systemName: "chevron.right")
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(DesignColor.secondaryText)
+            .accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private var walkingDistance: some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            Text(walkText)
+        } else {
+            Label(walkText, systemImage: "figure.walk")
+        }
     }
 
     @ViewBuilder
     private var content: some View {
-        if station.diva == nil {
-            noLiveDataView
-        } else if !lines.isEmpty {
-            let visible = Array(lines.prefix(maxLines).enumerated())
-            VStack(spacing: 0) {
-                ForEach(visible, id: \.offset) { index, line in
+        switch item.departures {
+        case .notSupported:
+            stationMessage("No live data for this stop")
+        case .unavailable:
+            stationMessage("Couldn't load departures. Try again.")
+                .accessibilityIdentifier("nearby-departures-unavailable")
+        case .loading:
+            ProgressView()
+                .controlSize(.small)
+                .tint(DesignColor.accentText)
+                .padding(.vertical, Spacing.sm)
+                .accessibilityLabel("Loading departures…")
+                .accessibilityIdentifier("nearby-departures-loading")
+        case .loaded(let rows, let updatedAt, let isStale):
+            if isStale {
+                Label("Saved data", systemImage: "clock.badge.exclamationmark")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(DesignColor.warning)
+                    .accessibilityLabel("Saved data from \(RelativeTime.updated(since: updatedAt))")
+            }
+            if rows.isEmpty {
+                stationMessage("No departures")
+                    .accessibilityIdentifier("nearby-departures-empty")
+            } else {
+                ForEach(rows) { row in
+                    Divider().overlay(DesignColor.separator)
                     DepartureLineRow(
-                        lineName: line.name,
-                        destination: line.towards,
-                        minutes: line.departures.departure.map { $0.departureTime.liveMinutes },
-                        walkMinutes: walkMinutes,
-                        nextIsLive: line.departures.departure.first?.departureTime.timeReal != nil,
+                        lineName: row.line,
+                        destination: row.destination,
+                        minutes: row.minutes,
+                        walkMinutes: isStale ? nil : item.walkMinutes,
+                        nextIsLive: row.isLive,
                         showFollowUp: false
                     )
-                    .padding(.vertical, Spacing.xs)
-                    .accessibilityElement(children: .contain)
-                    .accessibilityLabel("Line \(line.name) to \(line.towards)")
-                    if index < visible.count - 1 { Divider() }
+                    .padding(.vertical, Spacing.xxs)
                 }
             }
-        } else if failed {
-            errorMessageView
-        } else {
-            skeleton
         }
     }
 
-    private var noLiveDataView: some View {
-        label("No live data for this stop")
-            .accessibilityLabel("No live data for this stop")
-    }
-
-    private var errorMessageView: some View {
-        label("Couldn't load departures", color: .orange)
-            .accessibilityLabel("Couldn't load departures. Try again.")
-    }
-
-    // Placeholder rows shown while the first load is in flight.
-    private var skeleton: some View {
-        VStack(spacing: 0) {
-            ForEach(0..<3, id: \.self) { index in
-                DepartureLineRow(lineName: "00", destination: "Loading station", minutes: [0, 0])
-                    .padding(.vertical, Spacing.xs)
-                if index < 2 { Divider() }
-            }
-        }
-        .redacted(reason: .placeholder)
-        .shimmer()
-    }
-
-    private func label(_ text: String, color: Color = .secondary) -> some View {
-        Text(text)
+    private func stationMessage(_ title: LocalizedStringKey) -> some View {
+        Text(title)
             .font(.subheadline)
-            .foregroundStyle(color)
+            .foregroundStyle(DesignColor.secondaryText)
+            .fixedSize(horizontal: false, vertical: true)
             .padding(.vertical, Spacing.xs)
     }
 
-    private var stationAccessibilityLabel: String {
-        let walkText = walkMinutes.map {
-            String(localized: "Walking approximately \($0) minutes")
-        } ?? String(localized: "Distance unknown")
-        let linesText = lines.isEmpty
-            ? String(localized: "No departures loaded")
-            : String(localized: "Departures available")
-        let freshness = isStale ? String(localized: "Showing saved data.") : ""
-        return "\(station.name). \(walkText). \(linesText). \(freshness)"
+    private var walkText: String {
+        let distance = Measurement(value: item.distance.rounded(), unit: UnitLength.meters)
+            .formatted(.measurement(width: .abbreviated, usage: .asProvided))
+        return String(localized: "\(item.walkMinutes) min · \(distance)")
     }
 
     private var walkTextForAccessibility: String {
-        guard let distance else { return "" }
-        let walkMin = max(1, Int((distance / walkingSpeed).rounded()))
-        let measurement = distance < 1000
-            ? Measurement(value: distance.rounded(), unit: UnitLength.meters)
-            : Measurement(value: distance / 1000, unit: UnitLength.kilometers)
-        let distanceText = measurement.formatted(.measurement(width: .wide))
-        return String(localized: "Walking approximately \(walkMin) minutes, \(distanceText) away")
+        let distance = Measurement(value: item.distance.rounded(), unit: UnitLength.meters)
+            .formatted(.measurement(width: .wide, usage: .asProvided))
+        return String(localized: "Walking approximately \(item.walkMinutes) minutes, \(distance) away")
     }
-
-    private func walkText(_ meters: Double) -> String {
-        let walkMin = max(1, Int((meters / walkingSpeed).rounded()))
-        let kilometers = (meters / 1000).formatted(.number.precision(.fractionLength(1)))
-        let dist = meters < 1000 ? "\(Int(meters)) m" : "\(kilometers) km"
-        return "\(walkMin) min · \(dist)"
-    }
-
-    private func updatedText(_ date: Date) -> String {
-        RelativeTime.updated(since: date)
-    }
-}
-
-#Preview {
-    StationCardView(
-        station: Station(id: 1, diva: 60201435, name: "Karlsplatz",
-                         lat: 48.200832, lon: 16.369505),
-        distance: 280,
-        lines: []
-    )
-    .padding()
-    .background(DesignColor.cardBackground)
 }

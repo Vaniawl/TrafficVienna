@@ -85,11 +85,11 @@ final class DisruptionsViewModel {
     func load(force: Bool = false) async {
         guard !isLoadingRequest else { return }
         isLoadingRequest = true
-        if infos.isEmpty {
+        if state != .loaded {
             state = .loading
             isShowingSavedData = false
+            refreshErrorMessage = nil
         }
-        refreshErrorMessage = nil
         defer {
             isLoadingRequest = false
         }
@@ -99,18 +99,18 @@ final class DisruptionsViewModel {
             guard !Task.isCancelled else { return }
             infos = Self.normalized(snapshot.infos)
             isShowingSavedData = snapshot.isStale
-            if snapshot.isStale {
-                refreshErrorMessage = String(localized: "Showing saved data from the last successful update.")
-            }
+            refreshErrorMessage = snapshot.isStale
+                ? String(localized: "Showing saved data from the last successful update.")
+                : nil
             state = .loaded
         } catch {
+            guard !Task.isCancelled else { return }
             let message = error.monitorDisplayMessage
-            if infos.isEmpty {
-                state = .failed(message)
-                isShowingSavedData = false
-            } else {
+            if state == .loaded {
                 refreshErrorMessage = message
                 isShowingSavedData = true
+            } else {
+                state = .failed(message)
             }
         }
     }

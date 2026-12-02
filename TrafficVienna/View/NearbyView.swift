@@ -1,12 +1,3 @@
-//
-//  NearbyView.swift
-//  TrafficVienna
-//
-//  "Nearby" tab: stations around the user, each shown as a card with its next
-//  departures. Loading is coordinated by NearbyViewModel (sequential, shared
-//  "last updated", manual refresh) to stay within the API limit.
-//
-
 import SwiftUI
 import CoreLocation
 import MapKit
@@ -16,6 +7,7 @@ struct NearbyView: View {
     @ObservedObject private var locationManager: LocationManager
     @Bindable private var favoritesViewModel: FavoritesListViewModel
     @Bindable private var disruptionsViewModel: DisruptionsViewModel
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -47,22 +39,31 @@ struct NearbyView: View {
                     Button {
                         Task { await vm.load(force: true) }
                     } label: {
-                        if vm.isRefreshing {
+                        if vm.isLoading {
                             ProgressView().controlSize(.small)
                                 .accessibilityLabel("Refreshing departures")
                         } else {
                             Image(systemName: "arrow.clockwise")
                         }
                     }
-                    .disabled(vm.isRefreshing)
+                    .disabled(vm.isLoading)
                     .accessibilityLabel("Refresh departures")
                 }
             }
         }
-        .task {
+        .task(id: refreshContext) {
+            guard scenePhase == .active else { return }
+            await vm.load(force: false)
+            guard vm.hasLocation, !vm.items.isEmpty else { return }
+
             while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .seconds(60))
+                } catch {
+                    return
+                }
                 await vm.load(force: false)
-                try? await Task.sleep(for: .seconds(vm.items.isEmpty ? 5 : 60))
+                guard vm.hasLocation, !vm.items.isEmpty else { return }
             }
         }
         .background(DesignColor.background)
@@ -103,6 +104,7 @@ struct NearbyView: View {
                         actionTitle: "Open Settings",
                         action: openSettings
                     )
+                    .accessibilityIdentifier("nearby-status-card")
                 case .permissionRequired:
                     NearbyStatusCard(
                         icon: "location",
@@ -111,6 +113,7 @@ struct NearbyView: View {
                         actionTitle: "Allow location",
                         action: locationManager.requestLocationIfNeeded
                     )
+                    .accessibilityIdentifier("nearby-status-card")
                 case .locating:
                     NearbyStatusCard(
                         icon: nil,
@@ -119,6 +122,7 @@ struct NearbyView: View {
                         actionTitle: nil,
                         action: nil
                     )
+                    .accessibilityIdentifier("nearby-status-card")
                 case .noStations:
                     NearbyStatusCard(
                         icon: "tram.fill",
@@ -127,25 +131,18 @@ struct NearbyView: View {
                         actionTitle: "Refresh",
                         action: refresh
                     )
+                    .accessibilityIdentifier("nearby-status-card")
                 case .stations:
-                    if vm.isLoading {
-                        skeletonView
-                    }
+                    nearbyStationsHeader
 
                     ForEach(vm.items) { item in
                         NavigationLink {
                             StationDetailView(station: item.station)
                         } label: {
-                            StationCardView(
-                                station: item.station,
-                                distance: item.distance,
-                                lines: item.lines,
-                                failed: item.failed,
-                                updatedAt: item.updatedAt,
-                                isStale: item.isStale
-                            )
+                            StationCardView(item: item)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityIdentifier("nearby-station-\(item.id)")
                         .contextMenu {
                             let station = item.station
                             let isFav = favoritesViewModel.containsStation(id: station.id)
@@ -171,15 +168,26 @@ struct NearbyView: View {
                 }
             }
             .padding(.horizontal, horizontalSizeClass == .regular ? Spacing.xxxl : Spacing.md)
-            .padding(.vertical, Spacing.sm)
+            .padding(.top, Spacing.sm)
+            .padding(.bottom, Spacing.xxl)
         }
         .refreshable { await vm.load(force: true) }
         .animation(
             Motion.standard(reduceMotion: reduceMotion),
             value: favoritesViewModel.featuredDeparture?.id
         )
+        .accessibilityIdentifier("nearby-screen")
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Nearby stations")
+    }
+
+    private var nearbyStationsHeader: some View {
+        Text("Nearby stations")
+            .font(.title3.bold())
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .foregroundStyle(DesignColor.primaryText)
+            .accessibilityIdentifier("nearby-stations-header")
+            .accessibilityAddTraits(.isHeader)
     }
 
     private var dashboardState: NearbyDashboardState {
@@ -187,6 +195,16 @@ struct NearbyView: View {
             authorizationStatus: locationManager.authorizationStatus,
             hasLocation: vm.hasLocation,
             hasStations: !vm.items.isEmpty
+        )
+    }
+
+    private var refreshContext: NearbyRefreshContext {
+        let coordinate = locationManager.userLocation?.coordinate
+        return NearbyRefreshContext(
+            isActive: scenePhase == .active,
+            authorization: locationManager.authorizationStatus.rawValue,
+            latitudeBucket: coordinate.map { Int(($0.latitude * 1_000).rounded()) },
+            longitudeBucket: coordinate.map { Int(($0.longitude * 1_000).rounded()) }
         )
     }
 
@@ -211,26 +229,13 @@ struct NearbyView: View {
         Task { await vm.load(force: true) }
     }
 
-    private var skeletonView: some View {
-        VStack(spacing: Spacing.md) {
-            ForEach(0..<3, id: \.self) { index in
-                StationCardView(
-                    station: Station(id: index, diva: 60201435, name: "Loading station",
-                                     lat: 48.200832, lon: 16.369505),
-                    distance: Double(index * 100),
-                    lines: [],
-                    failed: false,
-                    updatedAt: nil,
-                    isStale: false
-                )
-                if index < 2 { Divider() }
-            }
-        }
-        .redacted(reason: .placeholder)
-        .shimmer()
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Loading stations")
-    }
+}
+
+private struct NearbyRefreshContext: Equatable {
+    let isActive: Bool
+    let authorization: Int32
+    let latitudeBucket: Int?
+    let longitudeBucket: Int?
 }
 
 #Preview {

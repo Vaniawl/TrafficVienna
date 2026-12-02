@@ -19,10 +19,15 @@
 import Foundation
 
 extension Error {
-    // User-facing description, with a friendlier note for rate limiting.
+    // Do not surface internal provider responses as user-facing copy.
     var monitorDisplayMessage: String {
-        if self is MonitorApiError {
-            return String(localized: "Service is busy right now. Please try again in a moment.")
+        if let apiError = self as? MonitorApiError {
+            switch apiError {
+            case .rateLimited:
+                return String(localized: "Service is busy right now. Please try again in a moment.")
+            case .rejected, .invalidResponse:
+                return String(localized: "Couldn’t load current data. Try again.")
+            }
         }
         let nsError = self as NSError
         if nsError.domain == NSURLErrorDomain {
@@ -40,6 +45,8 @@ actor MonitorService {
     private let minInterval: TimeInterval
     private let maxRetries: Int
     private let scheduler: MonitorScheduling
+    private let minRefreshInterval: TimeInterval
+    private let rateLimitDelay: TimeInterval
 
     private struct CacheEntry {
         let response: MonitorResponse
@@ -48,6 +55,9 @@ actor MonitorService {
 
     private var cache: [Int: CacheEntry] = [:]
     private var inFlight: [Int: Task<MonitorResponse, Error>] = [:]
+    private var departureCache: [Int: CacheEntry] = [:]
+    private var departureInFlight: [Int: Task<[Int: CacheEntry], Never>] = [:]
+    private let departureCacheLimit = 64
     private var trafficInfoCache: (infos: [TrafficInfo], timestamp: Date)?
     private var trafficInfoInFlight: Task<[TrafficInfo], Error>?
     // Next moment a network call is allowed to start (for spacing).
@@ -58,26 +68,30 @@ actor MonitorService {
         cacheTTL: TimeInterval = 30,
         minInterval: TimeInterval = 0.5,
         maxRetries: Int = 2,
-        scheduler: MonitorScheduling = SystemMonitorScheduler()
+        scheduler: MonitorScheduling = SystemMonitorScheduler(),
+        minRefreshInterval: TimeInterval = 15,
+        rateLimitDelay: TimeInterval = 15
     ) {
         self.network = network
         self.cacheTTL = cacheTTL
         self.minInterval = minInterval
         self.maxRetries = maxRetries
         self.scheduler = scheduler
+        self.minRefreshInterval = minRefreshInterval
+        self.rateLimitDelay = rateLimitDelay
     }
 
     /// Returns monitor data for a station DIVA, served from cache when fresh.
     /// On a network/rate-limit failure, falls back to the last known data
     /// (even if stale) so the UI keeps showing departures instead of an error.
-    /// - Parameter forceRefresh: bypass the freshness check (user refresh).
+    /// - Parameter forceRefresh: use the shorter manual-refresh freshness window.
     func monitor(diva: Int, forceRefresh: Bool = false) async throws -> MonitorResponse {
         try await monitorSnapshot(diva: diva, forceRefresh: forceRefresh).response
     }
 
     func monitorSnapshot(diva: Int, forceRefresh: Bool = false) async throws -> MonitorSnapshot {
         let now = await scheduler.now()
-        if !forceRefresh, let entry = cache[diva], isFresh(entry, now: now) {
+        if let entry = cache[diva], isFresh(entry, now: now, forceRefresh: forceRefresh) {
             return MonitorSnapshot(response: entry.response, updatedAt: entry.timestamp, isStale: false)
         }
 
@@ -94,15 +108,98 @@ actor MonitorService {
         }
     }
 
+    /// Departure-only batches share per-station work, including overlapping calls from
+    /// Nearby and Favourites. They never populate the detail cache, which owns alerts.
+    func departureSnapshots(divas: [Int], forceRefresh: Bool) async -> [Int: MonitorSnapshot] {
+        let requested = Set(divas)
+        guard !requested.isEmpty, !Task.isCancelled else { return [:] }
+        let now = await scheduler.now()
+        var snapshots: [Int: MonitorSnapshot] = [:]
+        var waiting: [Int: Task<[Int: CacheEntry], Never>] = [:]
+        var missing: [Int] = []
+
+        for diva in requested.sorted() {
+            if let entry = latestDepartures(for: diva), isFresh(entry, now: now, forceRefresh: forceRefresh) {
+                snapshots[diva] = snapshot(entry, isStale: false)
+            } else if let task = departureInFlight[diva] {
+                waiting[diva] = task
+            } else {
+                missing.append(diva)
+            }
+        }
+
+        // Limit query length when the user has many saved stations.
+        for start in stride(from: 0, to: missing.count, by: 8) {
+            let group = Array(missing[start..<min(start + 8, missing.count)])
+            let task = Task { await fetchDepartureEntries(for: group) }
+            for diva in group {
+                departureInFlight[diva] = task
+                waiting[diva] = task
+            }
+        }
+
+        for (diva, task) in waiting {
+            let fresh = await task.value
+            guard !Task.isCancelled else { return [:] }
+            if let entry = fresh[diva] {
+                snapshots[diva] = snapshot(entry, isStale: false)
+            } else if let saved = latestDepartures(for: diva) {
+                snapshots[diva] = snapshot(saved, isStale: true)
+            }
+        }
+        return snapshots
+    }
+
+    private func latestDepartures(for diva: Int) -> CacheEntry? {
+        guard let departure = departureCache[diva] else { return cache[diva] }
+        guard let detail = cache[diva], detail.timestamp > departure.timestamp else { return departure }
+        return detail
+    }
+
+    private func snapshot(_ entry: CacheEntry, isStale: Bool) -> MonitorSnapshot {
+        MonitorSnapshot(response: entry.response, updatedAt: entry.timestamp, isStale: isStale)
+    }
+
+    private func fetchDepartureEntries(for divas: [Int]) async -> [Int: CacheEntry] {
+        defer { for diva in divas { departureInFlight[diva] = nil } }
+        guard let response = try? await fetchWithRetry({ [network] in
+            try await network.fetchDepartureBatch(divas: divas)
+        }) else { return [:] }
+
+        let requested = Set(divas)
+        var monitorsByDiva: [Int: [Monitor]] = [:]
+        for monitor in response.data.monitors {
+            guard let diva = monitor.locationStop.properties.diva, requested.contains(diva) else { continue }
+            monitorsByDiva[diva, default: []].append(monitor)
+        }
+
+        let updatedAt = await scheduler.now()
+        // The provider omits stations with no departures, even in a successful
+        // single-DIVA response. Empty monitors are therefore a successful result.
+        let entries = Dictionary(uniqueKeysWithValues: divas.map { diva in
+            (diva, CacheEntry(
+                response: MonitorResponse(data: DataBlock(monitors: monitorsByDiva[diva] ?? [], trafficInfos: nil)),
+                timestamp: updatedAt
+            ))
+        })
+        departureCache.merge(entries) { _, fresh in fresh }
+        if departureCache.count > departureCacheLimit {
+            let oldest = departureCache.sorted { $0.value.timestamp < $1.value.timestamp }
+            for entry in oldest.prefix(departureCache.count - departureCacheLimit) {
+                departureCache[entry.key] = nil
+            }
+        }
+        return entries
+    }
+
     func trafficInfoList(forceRefresh: Bool = false) async throws -> [TrafficInfo] {
         try await trafficInfoSnapshot(forceRefresh: forceRefresh).infos
     }
 
     func trafficInfoSnapshot(forceRefresh: Bool = false) async throws -> TrafficInfoSnapshot {
         let now = await scheduler.now()
-        if !forceRefresh,
-           let trafficInfoCache,
-           now.timeIntervalSince(trafficInfoCache.timestamp) < cacheTTL {
+        if let trafficInfoCache,
+           now.timeIntervalSince(trafficInfoCache.timestamp) < freshnessWindow(forceRefresh) {
             return TrafficInfoSnapshot(
                 infos: trafficInfoCache.infos,
                 updatedAt: trafficInfoCache.timestamp,
@@ -133,8 +230,9 @@ actor MonitorService {
             return try await existing.value
         }
         let task = Task<MonitorResponse, Error> { [self] in
-            try await throttle()
-            return try await fetchWithRetry(diva: diva)
+            try await fetchWithRetry { [network] in
+                try await network.fetchMonitorData(diva: diva, includeArea: true)
+            }
         }
         inFlight[diva] = task
         defer { inFlight[diva] = nil }
@@ -148,8 +246,9 @@ actor MonitorService {
             return try await trafficInfoInFlight.value
         }
         let task = Task<[TrafficInfo], Error> { [self] in
-            try await throttle()
-            return try await fetchTrafficInfoWithRetry()
+            try await fetchWithRetry { [network] in
+                try await network.fetchTrafficInfoList().data.trafficInfos ?? []
+            }
         }
         trafficInfoInFlight = task
         defer { trafficInfoInFlight = nil }
@@ -158,51 +257,42 @@ actor MonitorService {
 
     // MARK: - Internals
 
-    private func isFresh(_ entry: CacheEntry, now: Date) -> Bool {
-        now.timeIntervalSince(entry.timestamp) < cacheTTL
+    private func freshnessWindow(_ forceRefresh: Bool) -> TimeInterval {
+        forceRefresh ? minRefreshInterval : cacheTTL
     }
 
-    // Claims the next time slot and sleeps until it's due. Reading and advancing
-    // `nextSlot` happens with no suspension in between, so bursts get spaced out.
-    private func throttle() async throws {
-        let now = await scheduler.now()
-        let slot = max(now, nextSlot)
-        nextSlot = slot.addingTimeInterval(minInterval)
+    private func isFresh(_ entry: CacheEntry, now: Date, forceRefresh: Bool) -> Bool {
+        now.timeIntervalSince(entry.timestamp) < freshnessWindow(forceRefresh)
+    }
 
-        let wait = slot.timeIntervalSince(now)
-        if wait > 0 {
+    // Re-check the shared gate after every sleep. A queued request must respect
+    // cooldowns announced while it was waiting, including those from retries.
+    private func throttle() async throws {
+        while true {
+            try Task.checkCancellation()
+            let now = await scheduler.now()
+            let wait = nextSlot.timeIntervalSince(now)
+            if wait <= 0 {
+                nextSlot = now.addingTimeInterval(minInterval)
+                return
+            }
             try await scheduler.sleep(for: .seconds(wait))
         }
     }
 
-    private func fetchWithRetry(diva: Int) async throws -> MonitorResponse {
+    private func fetchWithRetry<Value: Sendable>(
+        _ request: @Sendable () async throws -> Value
+    ) async throws -> Value {
         var attempt = 0
         while true {
+            try await throttle()
             do {
-                return try await network.fetchMonitorData(diva: diva, includeArea: true)
+                return try await request()
             } catch MonitorApiError.rateLimited {
-                guard attempt < maxRetries else { throw MonitorApiError.rateLimited }
-                let backoff = pow(2.0, Double(attempt)) * 0.8 // 0.8s, 1.6s, …
-                // Push the shared slot out so other queued calls also wait.
+                let cooldown = pow(2.0, Double(attempt)) * rateLimitDelay
                 let now = await scheduler.now()
-                nextSlot = max(nextSlot, now.addingTimeInterval(backoff))
-                try await scheduler.sleep(for: .seconds(backoff))
-                attempt += 1
-            }
-        }
-    }
-
-    private func fetchTrafficInfoWithRetry() async throws -> [TrafficInfo] {
-        var attempt = 0
-        while true {
-            do {
-                return try await network.fetchTrafficInfoList().data.trafficInfos ?? []
-            } catch MonitorApiError.rateLimited {
+                nextSlot = max(nextSlot, now.addingTimeInterval(cooldown))
                 guard attempt < maxRetries else { throw MonitorApiError.rateLimited }
-                let backoff = pow(2.0, Double(attempt)) * 0.8
-                let now = await scheduler.now()
-                nextSlot = max(nextSlot, now.addingTimeInterval(backoff))
-                try await scheduler.sleep(for: .seconds(backoff))
                 attempt += 1
             }
         }

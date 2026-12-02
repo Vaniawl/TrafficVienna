@@ -3,7 +3,7 @@ import XCTest
 
 @MainActor
 final class FavoritesListViewModelTests: XCTestCase {
-    func testStationsLoadMoveAndPersistOrder() {
+    func testStationsLoadMoveAndPersistOrder() async {
         let stations = StubFavoriteStationsRepository(stations: [station(1, "A"), station(2, "B")])
         let viewModel = makeViewModel(stationsRepo: stations)
         viewModel.loadStations()
@@ -14,7 +14,7 @@ final class FavoritesListViewModelTests: XCTestCase {
         XCTAssertEqual(stations.stations.map(\.name), ["B", "A"])
     }
 
-    func testRemovingStationUpdatesRepositoryAndViewState() {
+    func testRemovingStationUpdatesRepositoryAndViewState() async {
         let stations = StubFavoriteStationsRepository(stations: [station(1, "A")])
         let viewModel = makeViewModel(stationsRepo: stations)
         viewModel.loadStations()
@@ -33,6 +33,19 @@ final class FavoritesListViewModelTests: XCTestCase {
 
         XCTAssertEqual(viewModel.items.map(\.route.lineName), ["U1", "U4"])
         XCTAssertEqual(viewModel.items.map(\.id), viewModel.items.map(\.route))
+        XCTAssertTrue(viewModel.items.allSatisfy { $0.state == .available })
+    }
+
+    func testSavedRoutesAtTheSameStationShareOneDepartureSnapshot() async {
+        let routes = StubFavoritesRepository(routes: [route("U4", "Heiligenstadt"), route("U1", "Leopoldau")])
+        let monitor = StubMonitorProvider(result: .success(response(countdown: 5)))
+        let viewModel = makeViewModel(service: monitor, favoritesRepo: routes)
+
+        await viewModel.loadFavorites(forceRefresh: true)
+
+        let refreshes = await monitor.forceRefreshValues
+        XCTAssertEqual(refreshes, [true])
+        XCTAssertEqual(viewModel.items.count, 2)
         XCTAssertTrue(viewModel.items.allSatisfy { $0.state == .available })
     }
 
@@ -123,7 +136,7 @@ final class FavoritesListViewModelTests: XCTestCase {
         XCTAssertNil(viewModel.featuredDeparture)
     }
 
-    func testToggleStationUsesSharedRepositoryAndRefreshesViewState() {
+    func testToggleStationUsesSharedRepositoryAndRefreshesViewState() async {
         let stations = StubFavoriteStationsRepository()
         let viewModel = makeViewModel(stationsRepo: stations)
         let favorite = station(1, "A")
@@ -136,13 +149,13 @@ final class FavoritesListViewModelTests: XCTestCase {
 
     private func makeViewModel(
         service: StubMonitorProvider? = nil,
-        favoritesRepo: StubFavoritesRepository = StubFavoritesRepository(),
-        stationsRepo: StubFavoriteStationsRepository = StubFavoriteStationsRepository()
+        favoritesRepo: StubFavoritesRepository? = nil,
+        stationsRepo: StubFavoriteStationsRepository? = nil
     ) -> FavoritesListViewModel {
         FavoritesListViewModel(
             service: service ?? StubMonitorProvider(result: .success(response(countdown: 5))),
-            favoritesRepo: favoritesRepo,
-            stationsRepo: stationsRepo,
+            favoritesRepo: favoritesRepo ?? StubFavoritesRepository(),
+            stationsRepo: stationsRepo ?? StubFavoriteStationsRepository(),
             widgetSync: StubWidgetSync()
         )
     }

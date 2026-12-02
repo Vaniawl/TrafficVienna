@@ -11,6 +11,17 @@
         }
       }
     },
+    "%lld min · %@": {
+      "comment": "Nearby station card: walking time in minutes and a locale-formatted distance.",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld Min. · %@"
+          }
+        }
+      }
+    },
     "About": {
       "localizations": {
         "de": {
@@ -257,6 +268,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Abfahrten konnten nicht geladen werden. Versuche es erneut."
+          }
+        }
+      }
+    },
+    "Couldn’t load current data. Try again.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aktuelle Daten konnten nicht geladen werden. Versuche es erneut."
           }
         }
       }
@@ -787,6 +808,16 @@
         }
       }
     },
+    "No alerts": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keine Meldungen"
+          }
+        }
+      }
+    },
     "No alerts in this category": {
       "localizations": {
         "de": {
@@ -913,6 +944,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Keine Haltestellen in diesem Gebiet"
+          }
+        }
+      }
+    },
+    "No service alerts": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keine Störungsmeldungen"
           }
         }
       }
