@@ -13,7 +13,10 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _helpers import copy_repo, scratch_dir, validate  # noqa: E402
+from _helpers import copy_repo, scratch_dir, validate, source_asset  # noqa: E402
+
+# These source workflow regressions use a bundled test asset in application adopters.
+# They do not validate or replace an application's own CI/security scanners.
 
 
 class ValidateMutationBase(unittest.TestCase):
@@ -154,9 +157,9 @@ class TestCapabilityHonestyGuards(ValidateMutationBase):
     def test_model_tiering_false_claim_fails(self):
         m = self._matrix()
         text = m.read_text()
-        needle = 'codex:     { status: unsupported, note: "No per-agent model mapping'
+        needle = 'codex:     { status: unsupported, note: "Framework model_class mapping'
         self.assertIn(needle, text)
-        m.write_text(text.replace(needle, 'codex:     { status: supported, note: "No per-agent model mapping'))
+        m.write_text(text.replace(needle, 'codex:     { status: supported, note: "Framework model_class mapping'))
         self.assert_fails("model_tiering.codex claims 'supported'")
 
 
@@ -181,7 +184,7 @@ class TestSecretScanningCI(unittest.TestCase):
     forms are executable. NO real secret fixture is used anywhere."""
 
     REPO = Path(__file__).resolve().parent.parent.parent
-    WORKFLOW = REPO / ".github" / "workflows" / "quality.yml"
+    WORKFLOW = source_asset('quality.yml')
 
     def _secrets_run_steps(self) -> list[str]:
         import yaml
@@ -202,8 +205,8 @@ class TestSecretScanningCI(unittest.TestCase):
         self.assertIn("gitleaks_8.18.4_linux_x64.tar.gz", runs)
         self.assertIn("sha256sum -c", runs, "download must be checksum-verified")
         self.assertRegex(runs, r"[0-9a-f]{64}\s+gitleaks\.tar\.gz")
-        self.assertIn("negative control did not fire", runs,
-                      "a scanner with silently empty default rules must fail closed")
+        self.assertIn("for provider in .codex .agents", runs)
+        self.assertIn('test "$result" -eq 42', runs)
 
     def test_workflow_scans_history_and_tree_redacted_and_failing(self):
         runs = "\n".join(self._secrets_run_steps())
@@ -267,7 +270,7 @@ class TestDependencyVulnerabilityScanningCI(unittest.TestCase):
     shaped like real osv-scanner JSON output."""
 
     REPO = Path(__file__).resolve().parent.parent.parent
-    WORKFLOW = REPO / ".github" / "workflows" / "quality.yml"
+    WORKFLOW = source_asset('quality.yml')
 
     def _workflow(self) -> dict:
         import yaml

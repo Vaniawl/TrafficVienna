@@ -3,9 +3,8 @@ id: software-lifecycle
 title: Software Lifecycle Workflow
 description: >
   Full product lifecycle from discovery through user validation. The orchestrator
-  handles applicable stages directly and invokes specialists only for a concrete
-  need, enforcing delegated task contracts, evidence policy,
-  and scope-control policy at every gate.
+  applies the delegation policy to assign a writer and separate reviewer where required
+  and enforces task contracts, evidence and scope at each applicable gate.
 roles:
   - orchestrator
   - product-manager
@@ -39,13 +38,12 @@ exit_criteria:
 
 # Software Lifecycle Workflow
 
-Load `apple-team` in the main coordinator context. Select advise/execute from the request and team settings. Advice returns in conversation without tracked product writes. Implementation approval covers the complete bounded implementation/review/test/correction cycle; it does not authorize the entire backlog or external delivery. At most three workers run concurrently, reduced by project/environment limits; models inherit the user settings.
+Load `apple-team` in the main coordinator context. Select advise/execute from the request and team settings. Advice returns in conversation without tracked product writes. Implementation approval covers the complete bounded implementation/review/test/correction cycle; it does not authorize the entire backlog or external delivery. At most three workers run concurrently, reduced by project/environment limits. Choose worker models under the delegation policy.
 
-The coordinator handles work directly by default and invokes specialists only for a concrete
-need under the delegation policy. The stages below describe responsibilities and applicable
-quality gates, not mandatory subagent calls or a fifteen-stage checklist. Direct work follows
-the same applicable methods and evidence obligations. Significant/risky changes need an
-independent reviewer; ordinary self-checks do not meet that requirement.
+Apply the [delegation policy](../../policies/delegation-policy.md) to assign a writer and
+separate reviewer where required. Select additional specialists for a concrete need. The
+stages below describe responsibilities and applicable quality gates. Direct work follows
+the same applicable methods and evidence obligations.
 
 Select only stages applicable to the requested outcome. Record a reason only when an expected
 or risk-relevant gate is inapplicable/unavailable; do not enumerate all unrelated stages.
@@ -92,9 +90,9 @@ Independent needed work may run in parallel when inputs are ready and writers do
 ## Stage 5 — Implementation
 
 - **Purpose:** Build the smallest complete vertical slice satisfying the requirements.
-- **Role(s):** implementation-engineer (writer); data-database-engineer for schema/migrations; integration-architect for external integrations; code-reviewer at the gate (independent, read-only).
+- **Role(s):** implementation-engineer (writer); data-database-engineer for schema/migrations; integration-architect specifies external contracts, implementation-engineer writes the integration, and QA exercises failure and recovery; code-reviewer at the gate (independent, read-only).
 - **Inputs:** Requirements, ADRs, UX specs; an agent task contract per delegated slice.
-- **Outputs:** Code changes within `owned_files`; migrations with rollback notes; change referencing its backlog item (traceability).
+- **Outputs:** Code changes within `owned_files`; migrations with technology-supported recovery evidence; change referencing its backlog item (traceability).
 - **Gate:** Applicable independent review of the specific changed revision passed after findings/corrections; low-risk changes may finish with focused author validation when no independent gate is required. Author self-checks are never independent review. Architecture conformance checked against ADRs (deviations are Blocking); no changes outside owned files; task-level DoD lines met with evidence.
 - **Delegation notes:** Parallel implementation writers MUST have non-overlapping `owned_files` or separate worktrees (`scripts/create-worktree.sh`). The orchestrator re-runs or cites validation commands before integrating — a subagent's success claim is not evidence.
 
@@ -127,11 +125,11 @@ Independent needed work may run in parallel when inputs are ready and writers do
 ## Stage 9 — Accessibility
 
 - **Purpose:** Verify UI changes are usable with keyboard, screen reader, and zoom.
-- **Role(s):** accessibility-reviewer (read-only).
+- **Role(s):** Coordinator for focused low-risk checks; accessibility-reviewer (read-only) when the delegation risk matrix requires independent review.
 - **Inputs:** UI changes, UX specs, accessibility-user persona.
 - **Outputs:** Findings with severity and affected requirement.
 - **Gate:** No Blocking accessibility findings on changed UI; slice-level DoD accessibility line satisfied or `N/A` with reason.
-- **Applicability:** Affected UI; otherwise omit this stage.
+- **Applicability:** Affected UI; otherwise omit this stage. Mechanical low-risk edits use focused checks; significant interaction/semantics changes need independent runtime evidence under the delegation risk matrix.
 
 ## Stage 10 — Performance
 
@@ -156,13 +154,13 @@ Independent needed work may run in parallel when inputs are ready and writers do
 - **Role(s):** devops-release-engineer.
 - **Inputs:** Green integration gate; version and changelog inputs.
 - **Outputs:** Build artifacts, changelog entry, install/upgrade notes.
-- **Gate:** Build command and output recorded; install and upgrade validated (release-level DoD); rollback path stated.
+- **Gate:** Build command and output recorded; install and upgrade validated (release-level DoD); supported recovery strategy stated.
 
 ## Stage 13 — Release
 
 - **Purpose:** Ship the release with explicit human approval.
 - **Role(s):** devops-release-engineer (executes); product-owner (approves).
-- **Inputs:** Release checklist (`docs/releases/release-checklist.md`); packaging outputs.
+- **Inputs:** Fresh candidate-specific release checklist (from `agent-framework/templates/release-checklist.md`); packaging outputs.
 - **Outputs:** Released version, release notes, recorded human approval.
 - **Gate:** **Human approval recorded — releases are never agent-approved** (security policy, DoD contract). No auto-merge, no unapproved deploy.
 
@@ -170,9 +168,9 @@ Independent needed work may run in parallel when inputs are ready and writers do
 
 - **Purpose:** Confirm the release is observable and operable; watch for regressions.
 - **Role(s):** devops-release-engineer; performance-reliability-engineer.
-- **Inputs:** Deployed release; observability tooling; rollback procedure.
+- **Inputs:** Deployed release; observability tooling; supported recovery/containment procedure.
 - **Outputs:** Post-release health check with evidence; incidents/regressions filed to backlog.
-- **Gate:** Observability adequate to operate the change (release-level DoD); rollback verified available; any incident has a filed follow-up.
+- **Gate:** Observability adequate to operate the change (release-level DoD); supported recovery verified; any incident has a filed follow-up.
 
 ## Stage 15 — User validation
 
@@ -209,7 +207,7 @@ These routes are selected only when the request calls for them; they do not exte
    release, and Definition-of-Done gates. `NOT RUN` is never `PASS`; stub scripts
    count as `NOT RUN`.
 4. **Minimal role selection.** The orchestrator engages only the roles the current
-   task requires. Direct work with zero subagents is valid. Record only relevant gate exclusions; unrelated stages need no skip report.
+   task requires. Direct work is valid where the delegation policy allows it. Record only relevant gate exclusions.
 5. **Scope control at every stage.** Work outside owned files, unapproved
    dependencies, or behavior not traceable to an approved requirement stops the
    thread and lands in `BACKLOG.md` `Candidates` (scope-control policy).

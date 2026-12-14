@@ -1,6 +1,6 @@
 ---
 name: apple-team
-description: Handle Apple product requests through one coordinator; invoke specialists only for needed expertise, useful independent work or independent review.
+description: Coordinate Apple product work, with separate implementation and review for substantial changes.
 ---
 
 
@@ -11,18 +11,33 @@ Use when handling natural-language Apple product requests. Read only task-releva
 approved BACKLOG, ADRs, test strategy or threat model; on resume verify the relevant handover
 and checkout revision. Framework-only work skips Apple-domain audits. Retain confirmed context.
 
-## Work directly; delegate when needed
+Use the repository's `agent-framework/CONTEXT.md` to select a workflow's local `CONTEXT.md`.
+For authorized saved execution, use `docs/tasks/CONTEXT.md` and the task-folder template;
+advice does not create tracked artifacts unless saving is requested. Existing gates still apply.
 
-The main coordinator handles the request itself by default. Zero subagents is a valid route
-for advice and authorized implementation. Load the domain methods needed for your actual
-work; consult [routing.md](references/routing.md) when a specialist responsibility is needed.
-Do not load every role, skill or lifecycle stage to decide a simple request.
+## Select the delivery route
 
-Invoke specialists only for a concrete expertise gap, useful independent parallel work,
-risk-required independent review, or explicit user delegation. Record one short reason for
-an invoked role. Significant/risky changes require independent review under the
-[delegation policy](../../../agent-framework/canonical/policies/delegation-policy.md); author self-checks are not independent.
-Low-risk edits and contained recommendations may finish directly with relevant evidence.
+The coordinator handles advice and routine low-risk edits directly, including code fixes.
+In team-configured interactive sessions, follow the [required implementation and review split](../../../agent-framework/canonical/policies/delegation-policy.md#required-implementation-and-review-split)
+for approved new features and implementation requiring independent review, including complex or risky changes.
+Use [Codex model routing](../../../agent-framework/canonical/policies/delegation-policy.md#codex-model-routing)
+to select models for delegated work in opted-in interactive Codex execution.
+Consult [routing.md](references/routing.md) when a specialist responsibility is needed.
+Load only the roles, methods and stages relevant to the task.
+
+For native Apple behavior and delivery work, follow the
+[product-engineering router](../../../agent-framework/canonical/policies/apple-product-engineering.md#select-task-methods)
+to select and read only the applicable methods on receipt of the request. Use the same
+routing for direct work and scoped specialist briefs.
+
+Check a chosen method's actual availability before using it. Prefer an installed task-relevant
+skill; a supplied canonical entrypoint may be read directly when present. A catalog entry alone
+does not prove installation or tool access. If missing, report the exact method and continue
+independent work; adding optional methods to project.yaml and rendering needs authorized
+framework/configuration scope. Do not install the entire domain catalog.
+
+Invoke additional specialists for a concrete expertise gap, useful independent parallel work,
+risk-required review, or explicit delegation. Record one short reason for each invoked role.
 
 When delegating, read the selected role's authority and use the
 [task contract](../../../agent-framework/canonical/contracts/agent-task-contract.md) with only relevant context and methods.
@@ -30,10 +45,18 @@ Use actual native role selection when exposed, or explicitly pass role instructi
 spawn/wait tools and disclose the role-contract adapter. Missing required delegation is a
 blocker for that gate; continue independent work without inventing a completed review.
 Ownership is verified through the diff. Writers have disjoint files/worktrees; serialize
-native builds in one checkout. Inherit the user's model and reasoning; at most three workers
-or the lower project/host limit, with specialist subdelegation disabled by default.
+native builds in one checkout. Apply the [model selection policy](../../../agent-framework/canonical/policies/delegation-policy.md#model-selection).
+Use at most three workers or the lower project/host limit. Specialist subdelegation is disabled by default.
 
 ## Authorization and completion
+
+For a request to build native Apple screens, load the
+[first-request UI procedure](../../../agent-framework/canonical/skills/apple-experience-design/references/first-request.md).
+Carry the bounded request through visual direction, implementation, inspected runtime
+captures and corrections. The user need not separately ask for polish or approve routine
+visual choices. An explicit product-building request continues beyond scaffold creation;
+scaffold-only and advice requests retain their narrower scope. Optional design tools are
+not prerequisites. A specialist's design handoff returns to this coordinator for execution.
 
 Use configured advise/execute mode; explicit implementation requests authorize execute for
 that outcome. Advice writes no tracked product files. Direct implementation obeys the same

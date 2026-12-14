@@ -5,8 +5,8 @@
 
 ## Claude Code specifics (generated)
 
-- Framework roles are available in `.claude/agents/` (generated from `agent-framework/canonical/roles/`). Work directly by default; use a subagent only for a concrete task-specific need, with the task contract.
-- Plan-first triggers are defined once in the autonomy policy (digest in the AGENTS.md managed block imported above). Routine bounded edits need no plan phase.
+- Framework roles are available in `.claude/agents/` (generated from `agent-framework/canonical/roles/`). Follow the implementation and review split in `agent-framework/canonical/policies/delegation-policy.md` and use the task contract when delegating.
+- Plan-first triggers are defined once in the autonomy policy (digest in the mandatory agent-framework/canonical/operating-instructions.md routed from AGENTS.md). Routine bounded edits need no plan phase.
 - `.claude/settings.json` permissions enforce the security policy (no force-push, no secret reads). Do not weaken them without approval; validate.py pins the security-critical subset.
 - Skills live in `.claude/skills/` (generated). Load only domain skills relevant to the task.
 <!-- AGENT-FRAMEWORK:END -->

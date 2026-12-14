@@ -23,8 +23,66 @@
       "type": "array", "minItems": 1,
       "items": { "type": "object", "additionalProperties": false, "required": ["id", "task"], "properties": {
         "id": { "type": "string", "minLength": 1, "pattern": "^[a-z0-9][a-z0-9-]*$" },
-        "task": { "type": "string", "minLength": 5 }
+        "task": { "type": "string", "minLength": 5 },
+        "depends_on": { "type": "array", "uniqueItems": true, "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$" } },
+        "owned_files": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "string", "minLength": 1 } },
+        "implementation_model": { "type": "string", "minLength": 1 },
+        "reasoning_effort": {"type": "string", "enum": ["minimal", "low", "medium", "high", "xhigh"]},
+        "checks": { "type": "array", "minItems": 1, "items": {"type": "object", "additionalProperties": false, "required": ["id", "argv", "sha256"], "properties": {"id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$"}, "argv": {"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "Approved literal argv with absolute executable path outside the provider worktree"}, "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "SHA-256 of the approved executable"}, "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600, "default": 300}}} },
+        "independent_review": { "type": "string", "enum": ["required", "routine"], "default": "required", "description": "Classify as routine only after the owner checks the task against the delegation risk matrix. Unknown risk requires independent review." },
+        "review_evidence": {
+          "type": "object", "additionalProperties": false, "required": ["approved", "base_commit"],
+          "description": "Owner-approved data inputs for a managed serial task with required independent review.",
+          "properties": {
+            "approved": { "type": "boolean", "enum": [true] },
+            "base_commit": { "type": "string", "pattern": "^[0-9a-f]{40}(?:[0-9a-f]{24})?$" },
+            "architecture": {
+              "type": "array", "minItems": 1, "maxItems": 4,
+              "items": {
+                "type": "object", "additionalProperties": false,
+                "required": ["path", "sha256", "first_line", "last_line"],
+                "properties": {
+                  "path": { "type": "string", "minLength": 1, "maxLength": 200 },
+                  "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "SHA-256 of the entire immutable Git blob." },
+                  "first_line": { "type": "integer", "minimum": 1 },
+                  "last_line": { "type": "integer", "minimum": 1 }
+                }
+              }
+            },
+            "checks": {
+              "type": "array", "minItems": 1, "maxItems": 12, "uniqueItems": true,
+              "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$" },
+              "description": "Approved checks whose outcome and verified log hash may reach the reviewer."
+            },
+            "observations": {
+              "type": "array", "minItems": 1, "maxItems": 4,
+              "items": {
+                "type": "object", "additionalProperties": false,
+                "required": ["kind", "revision", "text"],
+                "properties": {
+                  "kind": { "type": "string", "enum": ["test", "visual"] },
+                  "revision": { "type": "string", "pattern": "^[0-9a-f]{40}(?:[0-9a-f]{24})?:[0-9a-f]{64}$" },
+                  "text": { "type": "string", "minLength": 1, "maxLength": 800 }
+                }
+              }
+            }
+          },
+          "anyOf": [
+            { "required": ["architecture"] }, { "required": ["checks"] }, { "required": ["observations"] }
+          ]
+        }
       } }
+    },
+    "supervision": {
+      "type": "object", "additionalProperties": false,
+      "description": "Enables managed execution with required owned paths and supervisor-run checks for every task. Omit for legacy execution.",
+      "properties": {
+        "review": { "type": "object", "additionalProperties": false, "required": ["model", "max_corrections"], "properties": {
+          "model": { "type": "string", "minLength": 1, "description": "Explicit model for a fresh read-only Codex review" },
+          "reasoning_effort": {"type": "string", "enum": ["minimal", "low", "medium", "high", "xhigh"]},
+          "max_corrections": { "type": "integer", "minimum": 0, "maximum": 5 }
+        } }
+      }
     },
     "budget": {
       "type": "object", "additionalProperties": false,
@@ -38,7 +96,7 @@
     },
     "provider_risk_acknowledged": {
       "type": "boolean", "default": false,
-      "description": "Explicit human acknowledgment required for real runs where declared policies are not provider-enforceable (kimi advisory permissions; offline/allowlist network on providers without egress enforcement)"
+      "description": "Explicit human acknowledgment required for advisory-only provider permissions (Kimi), declared-but-unenforced allowlists, and every real offline run. Codex restricts sandbox command egress and web search; MCP/plugin/model connections need separate review and are not certified offline."
     },
     "network_policy": {
       "type": "object", "additionalProperties": false, "required": ["mode"],
@@ -52,7 +110,7 @@
       "type": "object", "additionalProperties": false, "required": ["mode"],
       "properties": {
         "mode": { "type": "string", "enum": ["read-only", "workspace-write", "custom"] },
-        "denied_patterns": { "type": "array", "items": { "type": "string" }, "description": "e.g. 'git push --force *', 'rm -rf /*'" }
+        "denied_patterns": { "type": "array", "items": { "type": "string" }, "enum": [[]], "description": "Reserved for provider enforcement. Only an empty list is supported." }
       }
     },
     "max_restarts": { "type": "integer", "minimum": 0, "maximum": 100 },

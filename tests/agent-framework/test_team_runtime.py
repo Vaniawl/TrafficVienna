@@ -55,6 +55,73 @@ class TeamRuntimeTests(unittest.TestCase):
             frontmatter = path.read_text().split('---')[1]
             self.assertEqual(yaml.safe_load(frontmatter)['model'], 'inherit')
 
+    def test_opted_in_coordinator_keeps_routine_edits_direct_and_complex_review_separate(self):
+        self.set_team({'default_mode': 'advise', 'max_parallel_workers': 2, 'codex_model_routing': True})
+        result = render(self.repo)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        codex_role = self.repo / '.codex/agents/orchestrator.toml'
+        metadata = tomllib.loads(codex_role.read_text())
+        self.assertIn('assigns substantial implementation and review to separate agents', metadata['description'])
+        instructions = ' '.join(metadata['developer_instructions'].split())
+        self.assertIn('In team-configured interactive execution', instructions)
+        self.assertIn('delegate approved new features and implementation requiring independent review', instructions)
+        self.assertIn('including complex or risky changes, to an appropriate writer, followed by a separate reviewer',
+                      instructions)
+        self.assertIn('If either is unavailable, report the blocker and keep the gate open', instructions)
+        self.assertIn('Handle advice and routine low-risk edits directly, including code fixes', instructions)
+        self.assertIn('apply Codex model routing to select the model and effort for delegated work', instructions)
+
+        canonical = self.repo / 'agent-framework/canonical'
+        operating = (canonical / 'operating-instructions.md').read_text()
+        entrypoint = (self.repo / 'AGENTS.md').read_text()
+        self.assertIn('agent-framework/canonical/operating-instructions.md', entrypoint)
+        self.assertIn('Handle advice and routine low-risk edits directly, including code fixes', operating)
+        self.assertIn('including complex or risky changes, to a writer and then a separate reviewer', operating)
+
+        codex_policy = (canonical / 'policies/delegation-policy.md').read_text().split('### Codex model routing', 1)[1]
+        codex_policy = ' '.join(codex_policy.split('## Severity ladder', 1)[0].split())
+        self.assertIn('handles advice and routine low-risk edits directly, including code fixes, with this option enabled',
+                      codex_policy)
+        self.assertIn('including complex or risky changes, to a writer and then a separate reviewer', codex_policy)
+        self.assertIn('Bounded delegated implementation with clear ownership and focused checks | `gpt-6.1-terra`',
+                      codex_policy)
+        self.assertIn('Separate reviewer when the existing gates require one | `gpt-6.2-sol`', codex_policy)
+        self.assertNotIn('This includes routine code fixes', codex_policy)
+
+        for root in ('.agents/skills', '.claude/skills'):
+            with self.subTest(root=root):
+                apple_team = self.repo / root / 'apple-team'
+                skill = (apple_team / 'SKILL.md').read_text()
+                routing = (apple_team / 'references/routing.md').read_text()
+                self.assertIn('handles advice and routine low-risk edits directly, including code fixes', skill)
+                self.assertIn('to select models for delegated work in opted-in interactive Codex execution', skill)
+                self.assertIn('Handle advice, a typo or a routine low-risk code fix directly', routing)
+                self.assertIn('changes, require a writer and a separate reviewer', routing)
+
+    def test_codex_model_routing_is_opt_in_and_does_not_pin_models(self):
+        checker = module('team_model_routing', 'check-team.py')
+        for settings, enabled in (({}, False), ({'codex_model_routing': False}, False),
+                                  ({'codex_model_routing': True}, True)):
+            with self.subTest(settings=settings):
+                self.set_team(settings)
+                result = render(self.repo)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                with mock.patch.object(checker.shutil, 'which', return_value=None):
+                    preflight = checker.preflight(self.repo)
+                self.assertEqual(preflight['structural'], 'PASS', preflight['errors'])
+                self.assertIs(preflight['checks']['team']['settings']['codex_model_routing'], enabled)
+                entrypoint = (self.repo / 'AGENTS.md').read_text()
+                self.assertIn('follow the Codex model routing section', entrypoint)
+                self.assertIn('`agent-framework/canonical/policies/delegation-policy.md` when', entrypoint)
+                self.assertIn("`agent_framework.team.codex_model_routing` is `true`", entrypoint)
+                for name in ('orchestrator', 'implementation-engineer', 'code-reviewer'):
+                    role = tomllib.loads((self.repo / '.codex/agents' / f'{name}.toml').read_text())
+                    self.assertNotIn('model', role)
+                    self.assertNotIn('model_reasoning_effort', role)
+                config = tomllib.loads((self.repo / '.codex/config.toml').read_text())
+                self.assertNotIn('model', config)
+                self.assertNotIn('default_subagent_model', config['agents'])
+
     def test_legacy_missing_team_retains_existing_concurrency_and_claude_tiering(self):
         path = self.repo / 'project.yaml'
         data = yaml.safe_load(path.read_text())
@@ -68,13 +135,16 @@ class TeamRuntimeTests(unittest.TestCase):
 
     def test_invalid_team_rejected_before_writes_and_by_validator(self):
         for team in ({'default_mode': 'unknown'}, {'max_parallel_workers': 0}, {'max_parallel_workers': 4},
-                     {'max_parallel_workers': True}, {'max_parallel_workers': 1.5}, None, {'unexpected': True}):
+                     {'max_parallel_workers': True}, {'max_parallel_workers': 1.5}, None, {'unexpected': True},
+                     {'codex_model_routing': 'true'}, {'codex_model_routing': 1}, {'codex_model_routing': None}):
             with self.subTest(team=team):
                 self.set_team(team)
                 config = (self.repo / '.codex/config.toml').read_bytes()
+                entrypoint = (self.repo / 'AGENTS.md').read_bytes()
                 result = render(self.repo)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual((self.repo / '.codex/config.toml').read_bytes(), config)
+                self.assertEqual((self.repo / 'AGENTS.md').read_bytes(), entrypoint)
                 checked = validate(self.repo)
                 self.assertNotEqual(checked.returncode, 0)
                 self.assertIn('agent_framework.team', checked.stdout)
@@ -118,6 +188,30 @@ class TeamRuntimeTests(unittest.TestCase):
             role.write_text('broken = [')
             report = checker.preflight(self.repo)
             self.assertEqual(report['checks']['agents']['status'], 'FAIL')
+
+    def test_preflight_requires_all_managed_roles_and_permits_local_roles(self):
+        checker = module('team_role_coverage', 'check-team.py')
+        roles = self.repo / '.codex/agents'
+        (roles / 'local.toml').write_text('name="local"\ndescription="local role"\ndeveloper_instructions="read only"\n')
+        with mock.patch.object(checker.shutil, 'which', return_value=None):
+            report = checker.preflight(self.repo)
+            self.assertEqual(report['checks']['agents']['status'], 'PASS', report['errors'])
+            (roles / 'code-reviewer.toml').unlink()
+            report = checker.preflight(self.repo)
+        self.assertEqual(report['structural'], 'FAIL')
+        self.assertEqual(report['checks']['agents']['status'], 'FAIL')
+        self.assertIn('missing named agent: code-reviewer', report['errors'])
+
+    def test_native_preflight_checks_the_auto_loaded_entrypoint_route(self):
+        checker = module('team_entrypoint', 'check-team.py')
+        entrypoint = (self.repo / 'AGENTS.md').read_text()
+        route = 'Before any work, read `agent-framework/canonical/operating-instructions.md`.'
+        for prompt, expected in ((entrypoint, 'PASS'), (entrypoint.replace(route, ''), 'FAIL')):
+            with self.subTest(expected=expected), \
+                 mock.patch.object(checker.shutil, 'which', side_effect=lambda name: name if name == 'codex' else None), \
+                 mock.patch.object(checker, 'probe', return_value={'status': 'PASS', 'stdout': prompt}):
+                report = checker.preflight(self.repo, native_probe=True)
+                self.assertEqual(report['checks']['main_context']['status'], expected)
 
     def test_session_inventory_separates_configuration_and_availability_without_secrets(self):
         checker = module('team_inventory', 'check-team.py')
@@ -206,8 +300,12 @@ class TeamRuntimeTests(unittest.TestCase):
             {'id': 3, 'result': {'data': []}},
         ]) + '\n')
         process.stderr = io.StringIO('')
-        with mock.patch.object(smoke.subprocess, 'Popen', return_value=process), mock.patch.object(smoke, 'stop_process_group'):
-            smoke.run_appserver('/unused', self.repo, None, 5, queries=[{'method': 'mcpServerStatus/list', 'thread_scoped': True}])
+        fixture = self.repo / 'project.with spaces'
+        with mock.patch.object(smoke.subprocess, 'Popen', return_value=process) as launch, mock.patch.object(smoke, 'stop_process_group'):
+            smoke.run_appserver('/unused', fixture, None, 5, queries=[{'method': 'mcpServerStatus/list', 'thread_scoped': True}])
+        override = launch.call_args.args[0][-1]
+        self.assertTrue(override.startswith('projects='), override)
+        self.assertEqual(tomllib.loads(override), {'projects': {str(fixture): {'trust_level': 'trusted'}}})
         requests = [json.loads(line) for line in process.stdin.getvalue().splitlines()]
         self.assertNotIn('turn/start', [request.get('method') for request in requests])
         start = next(request for request in requests if request.get('method') == 'thread/start')
@@ -286,6 +384,10 @@ class TeamRuntimeTests(unittest.TestCase):
         correct_events = [spawned('author','implementation_engineer'),completed('author','author_marker'),
                           spawned('reviewer','code_reviewer'),completed('reviewer','review_marker')]
         self.assertTrue(smoke.verify_events(correct_events,list(roles.values()),roles)['independent_review_sequence'])
+        self_review_events = correct_events[:2] + [
+            spawned('author', 'code_reviewer'), completed('author', 'author_marker review_marker')
+        ]
+        self.assertFalse(smoke.verify_events(self_review_events, list(roles.values()), roles)['independent_review_sequence'])
         correct_events += [{'type':'item.completed','item':{'type':'collab_tool_call','tool':'wait','status':'completed',
                             'agents_states':{'author':{'status':'completed','message':'author_marker'}}}}]
         self.assertTrue(smoke.verify_events(correct_events,list(roles.values()),roles)['independent_review_sequence'])
@@ -294,6 +396,35 @@ class TeamRuntimeTests(unittest.TestCase):
         self.assertFalse(smoke.verify_events(correct_events + [same_worker_rework],list(roles.values()),roles)['independent_review_sequence'])
         correct_events += [spawned('rework','implementation_engineer'),completed('rework','author_marker')]
         self.assertFalse(smoke.verify_events(correct_events,list(roles.values()),roles)['independent_review_sequence'])
+
+    def test_native_agent_type_takes_precedence_over_the_task_name(self):
+        smoke = module('team_smoke_role_metadata', 'smoke-team.py')
+
+        def events_for(worker, task_name, role, marker):
+            spawn_call = {'type': 'function_call', 'name': 'spawn_agent', 'call_id': worker,
+                          'arguments': json.dumps({'agent_type': role, 'task_name': task_name})}
+            started = {'type': 'subAgentActivity', 'kind': 'started', 'id': worker,
+                       'agentThreadId': worker, 'agentPath': '/root/' + task_name}
+            completed = {'id': worker + '-turn', 'status': 'completed',
+                         'items': [{'type': 'agentMessage', 'text': marker}]}
+            return [
+                {'method': 'rawResponseItem/completed', 'params': {'item': spawn_call}},
+                {'method': 'item/completed', 'params': {'item': started}},
+                {'method': 'turn/completed', 'params': {'threadId': worker, 'turn': completed}},
+            ]
+
+        roles = {'implementation-engineer': 'author_marker', 'code-reviewer': 'review_marker'}
+        author = events_for('author', 'implement-currency', 'implementation-engineer', 'author_marker')
+        reviewer = events_for('reviewer', 'review-currency', 'code-reviewer', 'review_marker')
+        proof = smoke.verify_events(author + reviewer, [])
+        self.assertTrue(proof['independent_review_sequence'])
+        self.assertEqual(proof['roles_observed'], sorted(roles))
+        self.assertTrue(smoke.verify_events(author + reviewer, list(roles.values()), roles)['role_instruction_propagation'])
+
+        misleading = events_for('reviewer', 'code-reviewer', 'qa-test-engineer', 'review_marker')
+        proof = smoke.verify_events(author + misleading, list(roles.values()), roles)
+        self.assertFalse(proof['role_instruction_propagation'])
+        self.assertFalse(proof['independent_review_sequence'])
 
     def test_generic_marker_success_does_not_prove_native_named_discovery(self):
         smoke = module('team_smoke_named', 'smoke-team.py')

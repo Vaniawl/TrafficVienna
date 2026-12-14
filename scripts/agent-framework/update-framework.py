@@ -14,6 +14,12 @@ ref must be a tag or a commit SHA (ADR 0001 decision 1). A branch requires an ex
 --allow-mutable-ref. Set AF_REQUIRE_SIGNED_TAG=1 — as the update workflow does — to
 additionally require `git verify-tag` to pass before anything is copied.
 
+Apple products generated before export baselines were recorded need the original
+committed source snapshot. Run from a full source and product checkout. If the
+incoming source is shallow, supply a trusted full checkout with --baseline-from.
+Local working-tree sources remain supported, but only committed matching files
+receive source revision provenance.
+
 Bootstrap (repository that does not have this script yet):
 
   git clone --depth 1 <template-url> /tmp/af-template
@@ -69,11 +75,22 @@ import argparse
 import hashlib
 import json
 import os
+import re
+import secrets
 import shutil
+import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _payload import (
+    APPLE_SOURCE_URL, GENERATED_MANIFEST, PAYLOAD, PAYLOAD_EXCLUDE_DIRS, PAYLOAD_EXCLUDE_SUFFIXES,
+    PAYLOAD_MANIFEST, PROJECT_BUILD_GATES, SCAFFOLD_FILES, SCAFFOLD_PROVENANCE, SOURCE_MARKER,
+    payload_files as collect_payload, payload_path,
+)
 
 DEFAULT_TEMPLATE_URL = "https://github.com/skyphoenix-it/skyphoenix-enterprise-template.git"
 # No DEFAULT_TEMPLATE_REF. ADR 0001 decision 1: a mutable branch as the implicit default
@@ -84,54 +101,6 @@ DEFAULT_TEMPLATE_URL = "https://github.com/skyphoenix-it/skyphoenix-enterprise-t
 # ADR 0001 decision 3: git's `ext::` transport executes an arbitrary command, and a
 # leading `-` is parsed as an option. Neither is reachable through an allowlisted scheme.
 ALLOWED_URL_SCHEMES = ("https://", "ssh://", "file://")
-
-PAYLOAD_MANIFEST = "agent-framework/.framework-payload.json"
-SOURCE_MARKER = "agent-framework/.framework-source"
-GENERATED_MANIFEST = "agent-framework/generated-manifest.json"
-
-# Framework payload: template-owned content with no project-specific parts. Directories
-# are copied recursively. `generated-manifest.json`, `runs/`, and the review reports are
-# deliberately absent — see the safety contract above.
-PAYLOAD = [
-    "agent-framework/canonical",
-    "agent-framework/catalogs",
-    "agent-framework/schemas",
-    "agent-framework/providers",
-    "agent-framework/design-system",
-    "agent-framework/evals/rubrics.md",
-    "agent-framework/templates",
-    # Public trust anchor for template tag signatures. framework-update.yml imports it
-    # before `git verify-tag`, because a hosted runner starts with an empty keyring and
-    # verification would otherwise fail closed on every update forever (ADR 0001
-    # decisions 2/4). Public key material only — never the private half.
-    "agent-framework/trust",
-    "agent-framework/VERSION",
-    "agent-framework/README.md",
-    # Framework reference documentation. `provider-research.md` is also read by eval
-    # E11 (dated-source discipline); the review/verification reports are template
-    # process artifacts and are deliberately NOT shipped to adopting repositories.
-    "agent-framework/reports/migration-guide.md",
-    "agent-framework/reports/provider-research.md",
-    "agent-framework/reports/release-notes-v1.1.0.md",
-    "scripts/agent-framework",
-    "scripts/validate-repository.sh",
-    "scripts/ci.sh",
-    # Cited by the delegation policy and both lifecycle workflows (parallel writers
-    # must use isolated worktrees) — validate.py fails if canonical cites it and it
-    # is missing, so it is part of the payload, not optional tooling.
-    "scripts/create-worktree.sh",
-    "tests/agent-framework",
-]
-PAYLOAD_EXCLUDE_DIRS = {"__pycache__", "runs", ".git", ".pytest_cache"}
-PAYLOAD_EXCLUDE_SUFFIXES = (".pyc", ".pyo")
-
-# Scaffold files: shipped by the template but commonly customized downstream. Same
-# provenance rule as payload files, tracked separately so a customized CI workflow is
-# reported instead of overwritten.
-SCAFFOLD_FILES = {
-    ".github/workflows/quality.yml": ".github/workflows/quality.yml",
-    ".github/workflows/framework-update.yml": "agent-framework/templates/framework-update.yml",
-}
 
 # Known template baselines: bytes a file had in an earlier template version. Matching
 # one proves the file is untouched template output and may be upgraded in place.
@@ -233,22 +202,7 @@ def log(msg: str = ""):
 # ---------------------------------------------------------------- payload
 
 def payload_files(source: Path) -> dict[str, Path]:
-    """Map repo-relative path -> absolute source path for every payload file."""
-    found: dict[str, Path] = {}
-    for entry in PAYLOAD:
-        src = source / entry
-        if src.is_file():
-            found[entry] = src
-        elif src.is_dir():
-            for f in sorted(src.rglob("*")):
-                if not f.is_file():
-                    continue
-                if set(f.relative_to(src).parts) & PAYLOAD_EXCLUDE_DIRS:
-                    continue
-                if f.name.endswith(PAYLOAD_EXCLUDE_SUFFIXES):
-                    continue
-                found[f.relative_to(source).as_posix()] = f
-    return found
+    return collect_payload(source, roots=PAYLOAD)
 
 
 def load_payload_manifest(target: Path) -> dict:
@@ -259,9 +213,86 @@ def load_payload_manifest(target: Path) -> dict:
         data = json.loads(p.read_text(encoding="utf-8"))
     except json.JSONDecodeError:
         return {"files": {}, "scaffold": {}}
+    if not isinstance(data, dict):
+        raise Failed("Framework payload manifest must be a JSON object")
+    for key in ("source_commit", "export_commit"):
+        commit = data.get(key)
+        if commit is not None and (not isinstance(commit, str) or not re.fullmatch(r"[a-f0-9]{40}", commit)):
+            raise Failed(f"Framework payload manifest has an invalid {key}")
     data.setdefault("files", {})
-    data.setdefault("scaffold", {})
+    if data.get("scaffold_provenance") != SCAFFOLD_PROVENANCE:
+        # Older runs could save a local workflow's hash as if it came from the template.
+        # An exact incoming file or a known baseline still proves ownership.
+        data["scaffold"] = {}
+    else:
+        data.setdefault("scaffold", {})
+    for key, allowed in (("files", payload_path), ("scaffold", SCAFFOLD_FILES.__contains__)):
+        if not isinstance(data[key], dict) or any(
+            not allowed(rel) or not re.fullmatch(r"[a-f0-9]{64}", digest if isinstance(digest, str) else "")
+            for rel, digest in data[key].items()
+        ):
+            raise Failed(f"Framework payload manifest has invalid paths or digests in {key}")
     return data
+
+
+def git_root(root: Path) -> bool:
+    top = run_cmd(["git", "rev-parse", "--show-toplevel"], root, capture=True)
+    return top.returncode == 0 and Path(top.stdout.rstrip("\n")).resolve() == root.resolve()
+
+
+def original_export_commit(target: Path) -> str | None:
+    """Use product history only to locate a source revision, never as file ownership proof."""
+    if not (target / ".ios-foundation.json").is_file():
+        return None
+    result = run_cmd(["git", "--no-replace-objects", "log", "--max-parents=0",
+                      "--format=%s", "HEAD"], target, capture=True)
+    revisions = re.findall(r"^Import Apple Starter ([a-f0-9]{12}|[a-f0-9]{40})$",
+                           result.stdout, re.MULTILINE)
+    return revisions[0] if result.returncode == 0 and len(revisions) == 1 else None
+
+
+def archive_hashes(source: Path, commit: str, archive: Path) -> dict[str, str]:
+    """Read immutable Git archive members directly, without invoking their contents."""
+    git = run_cmd(["git", "--no-replace-objects", "archive", "--format=tar",
+                   f"--output={archive}", commit], source, capture=True)
+    if git.returncode:
+        raise Failed(f"Could not read framework source snapshot {commit[:12]}: {git.stderr.strip()}")
+    result = {}
+    with tarfile.open(archive) as snapshot:
+        for member in snapshot:
+            if member.isfile() and (payload_path(member.name) or member.name in SCAFFOLD_FILES
+                                    or member.name == PAYLOAD_MANIFEST):
+                with snapshot.extractfile(member) as content:
+                    result[member.name] = sha(content.read())
+    return result
+
+
+def verified_export_commit(baseline: Path, original: str) -> str | None:
+    if not baseline.is_dir() or not git_root(baseline):
+        return None
+    # Earlier generator releases put a 12-character prefix in the import
+    # message. Resolve it in the trusted source, where ambiguous names fail.
+    resolved = run_cmd(["git", "--no-replace-objects", "rev-parse", "--verify", f"{original}^{{commit}}"],
+                       baseline, capture=True)
+    commit = resolved.stdout.strip()
+    check = (run_cmd(["git", "--no-replace-objects", "merge-base", "--is-ancestor", commit, "HEAD"],
+                     baseline, capture=True)
+             if resolved.returncode == 0 and commit.startswith(original) else None)
+    return commit if check and check.returncode == 0 else None
+
+
+def recover_export_baseline(prior: dict, commit: str, hashes: dict[str, str]) -> dict:
+    if "agent-framework/VERSION" not in hashes or "scripts/agent-framework/render.py" not in hashes:
+        raise Failed(f"Snapshot {commit} does not contain an Apple framework export baseline")
+    return {
+        **prior,
+        "export_commit": commit,
+        "source_url": APPLE_SOURCE_URL,
+        "files": {name: digest for name, digest in hashes.items()
+                  if payload_path(name) and not name.startswith("tests/agent-framework/")},
+        "scaffold": {name: hashes[name] for name in SCAFFOLD_FILES
+                     if name in hashes and name != ".github/workflows/framework-update.yml"},
+    }
 
 
 def owned(rel: str, current: str | None, new_hash: str, prior: dict) -> bool:
@@ -317,21 +348,14 @@ class Journal:
             return
         for path, snapshot in reversed(self._entries):
             try:
+                contained(path)
                 if snapshot is None:
-                    if path.exists() or path.is_symlink():
+                    if path.exists():
                         path.unlink()
                 else:
                     data, mode = snapshot
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    tmp = path.parent / f".{path.name}.af-update-rollback-tmp"
-                    with open(tmp, "wb") as f:
-                        f.write(data)
-                    try:
-                        os.chmod(tmp, mode)
-                    except OSError:
-                        pass
-                    os.replace(tmp, path)
-            except OSError as e:
+                    replace_file(path, data, mode)
+            except (Failed, OSError) as e:
                 print(f"update-framework.py: ROLLBACK FAILED for {path}: {e} — the "
                       "repository may be left partially updated; inspect it with "
                       "`git status`/`git diff` and restore manually.", file=sys.stderr)
@@ -387,6 +411,24 @@ def write_text_file(target_path: Path, text: str):
     write_file(target_path, text.encode("utf-8"))
 
 
+def replace_file(path: Path, data: bytes, mode: int | None):
+    """Stage atomically in the same directory, respecting the umask for new files."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(f".{path.name}.af-update-{secrets.token_hex(12)}")
+    descriptor = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666 if mode is None else 0o600)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(data)
+            if mode is not None:
+                if hasattr(os, "fchmod"):
+                    os.fchmod(handle.fileno(), stat.S_IMODE(mode))
+                else:
+                    temp.chmod(stat.S_IMODE(mode))
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 def write_file(target_path: Path, data: bytes):
     """Write `data` to `target_path`, contained and journaled.
 
@@ -396,18 +438,24 @@ def write_file(target_path: Path, data: bytes):
     so a later refusal or failure can restore this exact byte content."""
     contained(target_path)
     _journal_record(target_path)
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target_path.parent / f".{target_path.name}.af-update-tmp"
-    with open(tmp, "wb") as f:
-        f.write(data)
-    if target_path.exists():
-        shutil.copymode(target_path, tmp)
-    os.replace(tmp, target_path)
+    mode = target_path.stat().st_mode if target_path.exists() else None
+    replace_file(target_path, data, mode)
 
 
-def sync_payload(source: Path, target: Path, prior: dict, adopt: bool, rep: Report) -> dict:
+def sync_payload(source: Path, target: Path, prior: dict, adopt: bool, rep: Report,
+                 *, include_source_tests: bool = True, omitted: tuple[str, ...] = (),
+                 committed: dict[str, str] | None = None) -> dict:
     """Install/update every payload file; remove payload files the template dropped."""
     files = payload_files(source)
+    if not include_source_tests:
+        omitted += ("tests/agent-framework",)
+
+    def included(name: str) -> bool:
+        return not any(name == path or name.startswith(path + "/") for path in omitted)
+
+    files = {rel: path for rel, path in files.items() if included(rel)}
+    if committed is not None and set(files) != {rel for rel in committed if payload_path(rel) and included(rel)}:
+        raise Failed("Framework source paths changed after verifying the source snapshot")
     if not files:
         raise Failed(f"no framework payload found in {source} — is it a template checkout?")
     new_manifest: dict[str, str] = {}
@@ -416,12 +464,22 @@ def sync_payload(source: Path, target: Path, prior: dict, adopt: bool, rep: Repo
     for rel, src in sorted(files.items()):
         data = src.read_bytes()
         new_hash = sha(data)
+        if committed is not None and committed[rel] != new_hash:
+            raise Failed(f"Framework source bytes changed after verifying the source snapshot: {rel}")
         new_manifest[rel] = new_hash
         dst = target / rel
         current = file_sha(dst)
         if current == new_hash:
             continue
         if not owned(rel, current, new_hash, prior):
+            if rel in PROJECT_BUILD_GATES and not adopt:
+                baseline = prior.get("files", {}).get(rel)
+                if baseline is None:
+                    del new_manifest[rel]
+                else:
+                    new_manifest[rel] = baseline
+                rep.note(f"kept customized {rel} — review it against the template gate")
+                continue
             conflicts.append((rel, dst, data))
             continue
         write_file(dst, data)
@@ -442,7 +500,7 @@ def sync_payload(source: Path, target: Path, prior: dict, adopt: bool, rep: Repo
     for rel, old_hash in sorted(prior.get("files", {}).items()):
         if rel in new_manifest:
             continue
-        dst = target / rel
+        dst = contained(target / rel)
         current = file_sha(dst)
         if current is None:
             continue
@@ -454,16 +512,21 @@ def sync_payload(source: Path, target: Path, prior: dict, adopt: bool, rep: Repo
     return new_manifest
 
 
-def sync_scaffold(source: Path, target: Path, prior: dict, adopt: bool, rep: Report) -> dict:
+def sync_scaffold(source: Path, target: Path, prior: dict, adopt: bool, rep: Report,
+                  *, apple_export: bool = False, committed: dict[str, str] | None = None) -> dict:
     """Install customizable template files (CI workflows) under the same ownership rule."""
     installed: dict[str, str] = {}
     conflicts: list[tuple[str, Path, bytes, str]] = []
     for rel, src_rel in SCAFFOLD_FILES.items():
+        if apple_export and rel == ".github/workflows/framework-update.yml":
+            continue
         src = source / src_rel
         if not src.is_file():
             continue
         data = src.read_bytes()
         new_hash = sha(data)
+        if committed is not None and committed.get(src_rel) != new_hash:
+            raise Failed(f"Framework source bytes changed after verifying the source snapshot: {src_rel}")
         dst = target / rel
         current = file_sha(dst)
         if current == new_hash:
@@ -471,7 +534,18 @@ def sync_scaffold(source: Path, target: Path, prior: dict, adopt: bool, rep: Rep
             continue
         if not owned(rel, current, new_hash, prior):
             conflicts.append((rel, dst, data, src_rel))
-            installed[rel] = current  # keep tracking the customized file's hash
+            baseline = prior.get("scaffold", {}).get(rel)
+            if baseline is not None:
+                installed[rel] = baseline
+            continue
+        if (rel == ".github/workflows/quality.yml" and current is not None
+                and ((target / "App.xcodeproj").is_dir() or (target / "Config/Context.json").is_file())
+                and file_sha(target / "scripts/validate-repository.sh") != file_sha(source / "scripts/validate-repository.sh")
+                and b"scripts/validate-context.py" not in data
+                and b"scripts/validate-context.py" in dst.read_bytes()):
+            # The workflow can drop its direct ICM check once the repository gate owns it.
+            installed[rel] = current
+            rep.note(f"kept {rel}: update the repository gate before removing the direct ICM check")
             continue
         write_file(dst, data)
         installed[rel] = new_hash
@@ -584,6 +658,44 @@ _SCAFFOLD_NOTE = ("> Scaffold created on framework adoption. Replace this with t
                   "content — the gates check that this file exists, not that it is true.\n")
 
 PROJECT_SCAFFOLD: dict[str, str] = {
+    "CONTEXT.md": (
+        "# Project context\n\n"
+        "Purpose: route work using project-owned scope and the installed framework.\n\n"
+        "## Inputs\n\n"
+        "| Source | Section / scope | Why |\n| --- | --- | --- |\n"
+        "| [Project](PROJECT.md) | Approved outcome and constraints | Scope |\n"
+        "| [Framework map](agent-framework/CONTEXT.md) | Applicable workflow only | Methods |\n"
+        "| [Tasks](docs/tasks/CONTEXT.md) | Active task only | Working state |\n\n"
+        "## Process\n\n"
+        "Select the approved outcome, then its framework workflow and affected component. "
+        "Extend this project-owned map with local component contracts as needed. "
+        "For setup, complete project scope and actual tool prerequisites; do not bootstrap "
+        "an existing app. For status, verify the active handover against the current "
+        "revision and actual stage evidence.\n\n"
+        "## Outputs\n\n"
+        "Owned changes and editable task handoffs; existing execution/review rules apply. "
+        "A file's presence is not proof of completion.\n"),
+    "docs/tasks/CONTEXT.md": (
+        "# Project task workspaces\n\n"
+        "Use one `docs/tasks/<task-id>.md` for a short saved task with scope, revision, evidence and next action. "
+        "For substantial work, copy `agent-framework/templates/task-folder/` to a new "
+        "`docs/tasks/<task-id>/` directory; never overwrite an existing task. "
+        "Advice creates no tracked workspace unless saving is requested.\n\n"
+        "## Inputs\n\n"
+        "Use the [framework map](../../agent-framework/CONTEXT.md), approved outcome, "
+        "relevant requirement and current checkout revision.\n\n"
+        "## Process\n\n"
+        "Fill task.md (approval, ownership, criteria, workflow, selected stages and checks); "
+        "use the template's numbered stages and editable output/ handoffs for substantial work. "
+        "Explain omitted stages/replacement inputs in task.md. Keep decision "
+        "links in decisions.md, actual commands/results in evidence.md, and revision/status/"
+        "next action in handover.md. Verify the handover revision on resume.\n\n"
+        "## Outputs and gates\n\n"
+        "Project-owned task folders contain CONTEXT.md, task.md, decisions.md, evidence.md "
+        "and handover.md. Code, ADRs and reports keep their existing homes; link to them. "
+        "Existing approval, independent review and evidence policies apply. Raw logs stay "
+        "ignored; folder presence does not prove completion. Autonomous supervisor state "
+        "remains in agent-framework/runs/.\n"),
     "PROJECT.md": (
         "# Project\n\n" + _SCAFFOLD_NOTE +
         "\n## Purpose\n\n## Status\n\n## Stack\n\n## Owner\n"),
@@ -815,16 +927,21 @@ def validate_template_checkout(src: Path, label: str) -> None:
                      f"(missing: {', '.join(missing)})")
 
 
-def acquire_source(args, workdir: Path, prior: dict) -> tuple[Path, str, str | None]:
+def acquire_source(args, workdir: Path, prior: dict, *, needs_history: bool = False
+                   ) -> tuple[Path, str, str | None, str]:
     if args.from_path:
         src = Path(args.from_path).expanduser().resolve()
         if not (src / "agent-framework" / "canonical").is_dir():
             raise Failed(f"--from {src} does not look like a template checkout "
                          "(no agent-framework/canonical/)")
-        # A re-exec hands the template's updater --from <fetched source>, which would
-        # otherwise drop the provenance of the fetch that just happened. The parent
-        # passes the resolved commit through the environment so it still gets recorded.
-        return src, f"local:{src}", os.environ.get("AF_SOURCE_COMMIT") or None
+        url = args.url or os.environ.get("AF_TEMPLATE_URL")
+        if not url and (src / "foundation/release.json").is_file():
+            url = APPLE_SOURCE_URL
+        if not url and os.environ.get("AF_UPDATE_REEXEC") == "1":
+            origin = run_cmd(["git", "config", "--get", "remote.origin.url"], src, capture=True)
+            url = origin.stdout.strip() if origin.returncode == 0 else None
+        return src, f"local:{src}", os.environ.get("AF_SOURCE_COMMIT") or None, (
+            url or prior.get("source_url") or DEFAULT_TEMPLATE_URL)
 
     url = validate_url(args.url or os.environ.get("AF_TEMPLATE_URL")
                        or prior.get("source_url") or DEFAULT_TEMPLATE_URL)
@@ -854,7 +971,7 @@ def acquire_source(args, workdir: Path, prior: dict) -> tuple[Path, str, str | N
         if p.returncode != 0:
             raise Failed(f"{' '.join(cmd)} failed:\n{(p.stderr or '').strip()}")
 
-    fetch = ["git", "fetch", "--depth", "1", "origin"]
+    fetch = ["git", "fetch"] + ([] if needs_history else ["--depth", "1"]) + ["origin"]
     fetch += [f"refs/tags/{ref}:refs/tags/{ref}"] if kind == "tag" else [sha_]
     p = run_cmd(fetch, cwd=dest, capture=True)
     if p.returncode != 0:
@@ -893,11 +1010,31 @@ def acquire_source(args, workdir: Path, prior: dict) -> tuple[Path, str, str | N
     validate_template_checkout(dest, f"{url}@{ref}")
 
     # Record the COMMIT, not the tag object: it is what a later bare re-run re-fetches.
-    return dest.resolve(), f"{url}@{ref} ({expected[:12]})", expected
+    return dest.resolve(), f"{url}@{ref} ({expected[:12]})", expected, url
+
+
+def committed_source(source: Path, claimed: str | None, archive: Path) -> tuple[str | None, dict | None]:
+    """Keep local working-tree sync support without attaching an unrelated Git revision."""
+    head = (run_cmd(["git", "--no-replace-objects", "rev-parse", "HEAD"], source, capture=True)
+            if git_root(source) else None)
+    commit = head.stdout.strip() if head and head.returncode == 0 else None
+    if claimed and claimed != commit:
+        raise Failed("Supplied framework source commit does not match the source checkout HEAD")
+    if not commit:
+        return None, None
+    hashes = archive_hashes(source, commit, archive)
+    paths = payload_files(source)
+    scaffolds = {name: source / name for name in SCAFFOLD_FILES.values() if (source / name).is_file()}
+    if ({rel for rel in hashes if payload_path(rel)} != set(paths)
+            or any(file_sha(path) != hashes.get(rel) for rel, path in (paths | scaffolds).items())):
+        if claimed:
+            raise Failed("Claimed framework source snapshot does not match the checkout payload")
+        return None, None
+    return commit, hashes
 
 
 def maybe_reexec(source: Path, target: Path, argv: list[str],
-                 source_commit: str | None = None):
+                 source_commit: str | None = None, source_url: str | None = None):
     """Run the TEMPLATE's updater when it differs from this one, so an outdated
     installed copy can never drive an upgrade."""
     if os.environ.get("AF_UPDATE_REEXEC") == "1":
@@ -921,6 +1058,8 @@ def maybe_reexec(source: Path, target: Path, argv: list[str],
     env = dict(os.environ, AF_UPDATE_REEXEC="1")
     if source_commit:
         env["AF_SOURCE_COMMIT"] = source_commit
+    if source_url:
+        env["AF_TEMPLATE_URL"] = source_url
     os.execve(sys.executable, [sys.executable, str(theirs),
                                "--from", str(source), "--target", str(target), *keep], env)
 
@@ -968,6 +1107,8 @@ def build_parser() -> argparse.ArgumentParser:
                          "env AF_TEMPLATE_URL)")
     ap.add_argument("--target", metavar="DIR", default=os.getcwd(),
                     help="repository to update (default: current directory)")
+    ap.add_argument("--baseline-from", metavar="DIR",
+                    help="trusted ios-starter Git checkout containing the legacy export's source revision")
     ap.add_argument("--allow-mutable-ref", action="store_true",
                     help="accept a branch as --ref (ADR 0001 decision 1: branches are "
                          "refused by default because this tool executes fetched code)")
@@ -977,6 +1118,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--retire-legacy", action="store_true",
                     help="delete superseded pre-v1.1.0 files whose bytes still match the "
                          "template baseline (modified ones are always kept)")
+    ap.add_argument("--skip-workflow-scaffolds", action="store_true",
+                    help="keep consumer-owned workflow files while updating the portable framework")
     ap.add_argument("--no-verify", action="store_true",
                     help="skip the verification gate (render still runs)")
     ap.add_argument("--dry-run", action="store_true",
@@ -1032,11 +1175,59 @@ def main(argv: list[str] | None = None) -> int:
                 "rendered with render.py, never synced onto itself. Run this in an "
                 "adopting repository (or pass --target).")
 
+        from _project import (COMPACT_OMITTED_PATHS, compact_export, provider_options,
+                              supports_compact_export, supports_provider_selection)
+
+        try:
+            providers = provider_options(real_target)
+            compact = compact_export(real_target)
+        except ValueError as error:
+            raise Failed(str(error)) from error
         prior = load_payload_manifest(real_target)
+        export_commit = prior.get("export_commit")
+        original = None if export_commit else original_export_commit(real_target)
+        apple_export = bool(original or export_commit)
+        check_inherited_baseline = bool(original and not prior.get("source_commit"))
+        installed_version = real_target / "agent-framework/VERSION"
+        inherited_baseline = (
+            (real_target / ".ios-foundation.json").is_file()
+            and not prior.get("export_commit")
+            and not prior.get("source_commit")
+            and installed_version.is_file()
+            and prior.get("framework_version") != installed_version.read_text(encoding="utf-8").strip()
+        )
+        if inherited_baseline and not original:
+            raise Failed("Legacy Apple Starter baseline needs a unique original import commit. "
+                         "Fetch the full product or enclosing repository history. If the import "
+                         "is absent, update the original product checkout and review its changes here.")
         workdir = Path(tempfile.mkdtemp(prefix="af-update-"))
         try:
-            source, source_desc, source_commit = acquire_source(args, workdir, prior)
-            maybe_reexec(source, real_target, argv, source_commit)
+            source, source_desc, claimed_commit, source_url = acquire_source(
+                args, workdir, prior, needs_history=check_inherited_baseline and not args.baseline_from)
+            if source == real_target:
+                raise Failed("The framework source and update target must be separate checkouts")
+            if providers is not None and not supports_provider_selection(source):
+                raise Failed("Incoming framework does not support project.yaml agent_framework.providers")
+            if compact and not supports_compact_export(source):
+                raise Failed("Incoming framework does not support the compact Apple export profile")
+            maybe_reexec(source, real_target, argv, claimed_commit, source_url)
+            source_commit, committed = committed_source(source, claimed_commit, workdir / "incoming.tar")
+            if not source_commit:
+                rep.note("source has no matching committed framework snapshot; revision provenance is unavailable")
+            if original:
+                baseline = Path(args.baseline_from).expanduser().resolve() if args.baseline_from else source
+                export_commit = verified_export_commit(baseline, original)
+                if inherited_baseline and not export_commit:
+                    raise Failed(f"Original Apple Starter snapshot {original} is unavailable in source history. "
+                                 "Use a source with full history or pass --baseline-from with a trusted checkout "
+                                 "containing that revision.")
+                if check_inherited_baseline and export_commit:
+                    hashes = archive_hashes(baseline, export_commit, workdir / "original.tar")
+                    copied_manifest = hashes.get(PAYLOAD_MANIFEST)
+                    if inherited_baseline or (copied_manifest and
+                                              copied_manifest == file_sha(real_target / PAYLOAD_MANIFEST)):
+                        prior = recover_export_baseline(prior, export_commit, hashes)
+                        log(f"Recovered original Apple Starter baseline at {export_commit}")
 
             version = (source / "agent-framework" / "VERSION").read_text(encoding="utf-8").strip()
             log(f"agent framework {version} → {real_target}")
@@ -1066,18 +1257,26 @@ def main(argv: list[str] | None = None) -> int:
                 log(f"currently installed: {prior['framework_version']} from {installed_from}")
 
             log("syncing framework payload ...")
-            new_files = sync_payload(source, work_target, prior, args.adopt, rep)
-            new_scaffold = sync_scaffold(source, work_target, prior, args.adopt, rep)
+            consumer_gates = providers is not None or apple_export
+            new_files = sync_payload(source, work_target, prior, args.adopt, rep,
+                                     include_source_tests=not consumer_gates,
+                                     omitted=COMPACT_OMITTED_PATHS if compact else (),
+                                     committed=committed)
+            new_scaffold = (prior["scaffold"] if args.skip_workflow_scaffolds
+                            else sync_scaffold(source, work_target, prior, args.adopt, rep,
+                                               apple_export=apple_export, committed=committed))
 
             log("checking project setup ...")
-            for name in ("AGENTS.md", "CLAUDE.md"):
-                ensure_markers(work_target, name, rep)
+            ensure_markers(work_target, "AGENTS.md", rep)
+            if providers is None or "claude" in providers:
+                ensure_markers(work_target, "CLAUDE.md", rep)
+                merge_claude_permissions(source, work_target, rep)
             ensure_gitignore(work_target, rep)
             ensure_candidates(work_target, rep)
             ensure_project_yaml(work_target, rep)
-            ensure_project_scaffold(source, work_target, rep)
+            if not apple_export:
+                ensure_project_scaffold(source, work_target, rep)
             ensure_research_dir(work_target, rep)
-            merge_claude_permissions(source, work_target, rep)
             handle_legacy(work_target, args.retire_legacy, rep)
 
             # Deterministic hook for the rollback regression test: forces a failure after
@@ -1087,18 +1286,22 @@ def main(argv: list[str] | None = None) -> int:
                 raise Failed("injected failure (AF_UPDATE_TEST_FORCE_FAILURE=1) — test-only, "
                              "used to exercise the rollback path")
 
-            write_file(work_target / PAYLOAD_MANIFEST,
-                       (json.dumps({"framework_version": version,
-                                    "template": source_desc if not args.from_path else "local checkout",
-                                    "source_url": args.url or os.environ.get("AF_TEMPLATE_URL")
-                                    or prior.get("source_url") or DEFAULT_TEMPLATE_URL,
-                                    "source_commit": source_commit or prior.get("source_commit"),
-                                    "files": dict(sorted(new_files.items())),
-                                    "scaffold": dict(sorted(new_scaffold.items()))},
-                                   indent=2) + "\n").encode("utf-8"))
+            template = ("ios-starter" if apple_export else
+                        ("local checkout" if source_commit is None else source_url))
+            metadata = {"framework_version": version, "template": template, "source_url": source_url,
+                        "source_commit": source_commit}
+            if export_commit:
+                metadata["export_commit"] = export_commit
+            metadata.update(files=dict(sorted(new_files.items())), scaffold_provenance=SCAFFOLD_PROVENANCE,
+                            scaffold=dict(sorted(new_scaffold.items())))
+            manifest_path = work_target / PAYLOAD_MANIFEST
+            manifest = (json.dumps(metadata, indent=2) + "\n").encode("utf-8")
+            if file_sha(manifest_path) != sha(manifest):
+                write_file(manifest_path, manifest)
 
             log("rendering provider artifacts ...")
             p = run_cmd([sys.executable, "scripts/agent-framework/render.py"]
+                        + (["--verify"] if consumer_gates else [])
                         + (["--adopt"] if args.adopt else []), work_target, capture=True)
             if p.returncode == 2:
                 log((p.stdout or "") + (p.stderr or ""))
@@ -1111,7 +1314,7 @@ def main(argv: list[str] | None = None) -> int:
             # A dry run predicts the plan through render (where the real refusal lives)
             # and stops there: the unit tests/evals phase is too slow to pay for twice,
             # and the render outcome is the part decision 5 requires to be trustworthy.
-            if not args.no_verify and not args.dry_run:
+            if not consumer_gates and not args.no_verify and not args.dry_run:
                 log("verifying ...")
                 verify(work_target, rep)
 
@@ -1119,6 +1322,8 @@ def main(argv: list[str] | None = None) -> int:
             log("")
             if args.dry_run:
                 log("re-run without --dry-run to apply.")
+            elif consumer_gates:
+                log("Provider gates passed: render, validate, drift. Source tests and evals belong in the full framework checkout.")
             elif args.no_verify:
                 log("NOT VERIFIED (--no-verify). Run ./scripts/ci.sh before committing.")
             else:
@@ -1145,7 +1350,7 @@ def main(argv: list[str] | None = None) -> int:
             "non-permission keys). Then re-run with --adopt: every file is copied to "
             "<name>.bak-pre-framework before being taken over.")
         return 2
-    except Failed as e:
+    except (Failed, tarfile.TarError) as e:
         if not args.dry_run:
             journal.rollback()
         log("")

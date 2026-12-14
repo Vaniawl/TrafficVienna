@@ -35,17 +35,20 @@ import json, sys
 rc = int(sys.argv[1])
 with open(sys.argv[2], encoding="utf-8", errors="replace") as f:
     raw = f.read()
-out = {"session_ref": None, "text": "", "cost_usd": 0.0, "tokens": 0, "exit_kind": "completed"}
+out = {"session_ref": None, "text": "", "cost_usd": None, "tokens": None, "exit_kind": "completed"}
 try:
     d = json.loads(raw)
     out["session_ref"] = d.get("session_id")
     out["text"] = d.get("result", "")
-    out["cost_usd"] = d.get("total_cost_usd") or 0.0
-    usage = d.get("usage") or {}
+    out["cost_usd"] = d.get("total_cost_usd")
+    usage = d.get("usage")
     # Include cache tokens: they dominate long sessions and must count toward
     # max_total_tokens (review finding KF-L03).
-    out["tokens"] = (usage.get("input_tokens") or 0) + (usage.get("output_tokens") or 0) \
-        + (usage.get("cache_creation_input_tokens") or 0) + (usage.get("cache_read_input_tokens") or 0)
+    if isinstance(usage, dict):
+        counters = (usage.get("input_tokens"), usage.get("output_tokens"),
+                    usage.get("cache_creation_input_tokens", 0), usage.get("cache_read_input_tokens", 0))
+        if all(type(value) is int and value >= 0 for value in counters):
+            out["tokens"] = sum(counters)
     if d.get("subtype") == "error_max_turns":
         out["exit_kind"] = "context-exhausted"
 except Exception:

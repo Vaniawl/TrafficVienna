@@ -141,6 +141,13 @@ The refusal lists every conflicting path. For each one:
   `plugin`, `instructions`, …) is project-owned and survives every render, so a
   local-LLM provider block never collides.
 
+Customized `scripts/ci.sh`, `scripts/validate-repository.sh` and CI workflows
+stay in place on routine updates, including repeat runs. Compare the retained checks
+with the incoming template, and keep running the project's own validation. Older
+workflow metadata could include local hashes, so a legacy hash alone cannot authorize
+replacement. Exact template matches reestablish ownership. Use
+`--adopt` only when deliberately replacing the retained copies after review.
+
 Files that commonly collide on first adoption: `.codex/config.toml`,
 `.kimi-code/README.md`, `.kimi-code/AGENTS.md`, `.claude/rules/agent-framework.md`,
 `.aiassistant/rules/*.md`, `.claude/agents/*`, `.codex/agents/*`, `.kimi-code/agents/*`,

@@ -1,0 +1,109 @@
+{
+  "run_id": "approved-parallel-pilot",
+  "base_commit": "0000000000000000000000000000000000000000",
+  "max_parallel_workers": 2,
+  "budget": {
+    "max_wall_seconds": 900,
+    "max_task_seconds": 1200,
+    "max_provider_calls": 16,
+    "max_total_tokens": 160000
+  },
+  "managed_run": {
+    "objective": "Exercise parallel worktrees and exact integration checks in a disposable pilot",
+    "provider": "codex",
+    "model": "gpt-6.1-terra",
+    "min_useful_work_minutes": 1,
+    "scope_boundary": "Only the two root Markdown files listed as owned files",
+    "definition_of_done": "The required content checks pass and the implementation receives independent review",
+    "approved_backlog": [
+      {
+        "id": "implementation",
+        "task": "Create supervised-pilot.md with the exact line 'Supervisor pilot: implementation' and a one-sentence description of the pilot.",
+        "owned_files": [
+          "supervised-pilot.md"
+        ],
+        "implementation_model": "gpt-6.1-terra",
+        "reasoning_effort": "high",
+        "checks": [
+          {
+            "id": "expected-line",
+            "argv": [
+              "/absolute/path/to/check-pilot-file.sh",
+              "supervised-pilot.md"
+            ],
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "timeout_seconds": 10
+          }
+        ]
+      },
+      {
+        "id": "summary",
+        "task": "Create supervised-pilot-summary.md with the exact line 'Supervisor pilot: summary' and a sentence about the pilot's independent task ownership.",
+        "independent_review": "routine",
+        "owned_files": [
+          "supervised-pilot-summary.md"
+        ],
+        "checks": [
+          {
+            "id": "expected-line",
+            "argv": [
+              "/absolute/path/to/check-pilot-file.sh",
+              "supervised-pilot-summary.md"
+            ],
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "timeout_seconds": 10
+          }
+        ]
+      }
+    ],
+    "supervision": {
+      "review": {
+        "model": "gpt-6.2-sol",
+        "reasoning_effort": "medium",
+        "max_corrections": 1
+      }
+    },
+    "network_policy": {
+      "mode": "offline"
+    },
+    "provider_risk_acknowledged": false,
+    "command_policy": {
+      "mode": "workspace-write"
+    },
+    "max_restarts": 1,
+    "heartbeat_seconds": 5,
+    "checkpoint_interval_minutes": 1
+  },
+  "task_budgets": {
+    "implementation": {
+      "max_task_seconds": 600,
+      "max_provider_calls": 8,
+      "max_total_tokens": 80000
+    },
+    "summary": {
+      "max_task_seconds": 600,
+      "max_provider_calls": 8,
+      "max_total_tokens": 80000
+    }
+  },
+  "integration_checks": [
+    {
+      "id": "implementation",
+      "argv": [
+        "/absolute/path/to/check-pilot-file.sh",
+        "supervised-pilot.md"
+      ],
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "timeout_seconds": 10
+    },
+    {
+      "id": "summary",
+      "argv": [
+        "/absolute/path/to/check-pilot-file.sh",
+        "supervised-pilot-summary.md"
+      ],
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "timeout_seconds": 10
+    }
+  ]
+}

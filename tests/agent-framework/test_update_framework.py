@@ -13,6 +13,7 @@ end-to-end test therefore runs render/validate/check-drift explicitly instead.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -22,7 +23,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _helpers import REPO_ROOT, SCRIPTS, run, scratch_dir  # noqa: E402
+from _helpers import REPO_ROOT, SCRIPTS, run, scratch_dir, updater_source_fixture  # noqa: E402
 
 UPDATER = SCRIPTS / "update-framework.py"
 
@@ -125,6 +126,56 @@ class TestSafetyContract(UpdaterTestBase):
         p = self.update()
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertTrue((self.repo / ".claude" / "agents" / "orchestrator.md").exists())
+
+    def test_custom_build_gates_and_workflow_survive_repeat_updates(self):
+        ci = self.repo / "scripts/ci.sh"
+        validator = self.repo / "scripts/validate-repository.sh"
+        workflow = self.repo / ".github/workflows/quality.yml"
+        workflow.parent.mkdir(parents=True, exist_ok=True)
+        initial_overrides = {
+            validator: b"#!/bin/bash\n# Adopter validation\n",
+            workflow: b"name: Adopter quality\non: push\njobs: {}\n",
+        }
+        for path, content in initial_overrides.items():
+            path.write_bytes(content)
+        result = self.update()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        original_ci_hash = self.payload_manifest()["files"]["scripts/ci.sh"]
+        custom = {**initial_overrides, ci: b"#!/bin/bash\n# Adopter CI\n"}
+        ci.write_bytes(custom[ci])
+
+        for _ in range(2):
+            result = self.update()
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            for path, content in custom.items():
+                self.assertEqual(path.read_bytes(), content)
+            manifest = self.payload_manifest()
+            self.assertEqual(manifest["files"]["scripts/ci.sh"], original_ci_hash)
+            self.assertNotIn("scripts/validate-repository.sh", manifest["files"])
+            self.assertNotIn(".github/workflows/quality.yml", manifest["scaffold"])
+
+        result = self.update("--adopt")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for path, content in custom.items():
+            self.assertEqual(path.with_name(path.name + ".bak-pre-framework").read_bytes(), content)
+            self.assertEqual(path.read_bytes(), (REPO_ROOT / path.relative_to(self.repo)).read_bytes())
+
+    def test_legacy_scaffold_hash_is_not_proof_of_template_ownership(self):
+        result = self.update()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        workflow = ".github/workflows/quality.yml"
+        custom = b"name: Existing product checks\non: push\njobs: {}\n"
+        (self.repo / workflow).write_bytes(custom)
+        manifest = self.payload_manifest()
+        manifest.pop("scaffold_provenance")
+        manifest["scaffold"][workflow] = hashlib.sha256(custom).hexdigest()
+        path = self.repo / "agent-framework/.framework-payload.json"
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+
+        result = self.update()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.repo / workflow).read_bytes(), custom)
+        self.assertNotIn(workflow, self.payload_manifest()["scaffold"])
 
     def test_generated_manifest_is_never_copied(self):
         """THE data-loss defect this tool exists to prevent: copying the template's
@@ -295,6 +346,14 @@ class TestCustomizedCiPreserved(UpdaterTestBase):
     CUSTOM_CI = ("name: Quality\non: [push]\njobs:\n  custom:\n    runs-on: self-hosted\n"
                  "    steps:\n      - run: echo REPO-SPECIFIC-PIPELINE\n")
 
+    def setUp(self):
+        super().setUp()
+        self.source = updater_source_fixture(self.tmp / 'source')
+
+    def update(self, *args, **kwargs):
+        return run([sys.executable, str(UPDATER), '--from', str(self.source),
+                    '--target', str(self.repo), '--no-verify', *args], cwd=self.repo, **kwargs)
+
     def _write_custom_ci(self) -> Path:
         wf = self.repo / ".github" / "workflows" / "quality.yml"
         wf.parent.mkdir(parents=True, exist_ok=True)
@@ -309,6 +368,38 @@ class TestCustomizedCiPreserved(UpdaterTestBase):
         self.assertIn("REPO-SPECIFIC-PIPELINE", wf.read_text(encoding="utf-8"))
         self.assertIn("kept customized .github/workflows/quality.yml", p.stdout)
         self.assertFalse(wf.with_name(wf.name + ".bak-pre-framework").exists())
+
+    def test_managed_quality_keeps_context_step_until_custom_gate_is_updated(self):
+        workflow = Path(".github/workflows/quality.yml")
+        gate = Path("scripts/validate-repository.sh")
+        new_workflow = (self.source / workflow).read_bytes()
+        repository_step = b"      - run: bash ./scripts/validate-repository.sh\n"
+        self.assertIn(repository_step, new_workflow)
+        old_workflow = new_workflow.replace(repository_step, repository_step + (
+            b"      - if: ${{ hashFiles('Config/Context.json') != '' }}\n"
+            b"        run: python3 scripts/validate-context.py\n"
+        ), 1)
+        (self.source / workflow).write_bytes(old_workflow)
+        result = self.update()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        (self.source / workflow).write_bytes(new_workflow)
+        old_gate = b"#!/bin/bash\n# Project-owned validation\n"
+        (self.repo / gate).write_bytes(old_gate)
+        marker = self.repo / "Config/Context.json"
+        marker.parent.mkdir(exist_ok=True)
+        marker.write_text('{"schema":1,"kind":"apple-project-context"}\n', encoding="utf-8")
+        result = self.update()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("update the repository gate before removing the direct ICM check", result.stdout)
+        self.assertEqual((self.repo / workflow).read_bytes(), old_workflow)
+        self.assertEqual((self.repo / gate).read_bytes(), old_gate)
+        self.assertEqual(self.payload_manifest()["scaffold"][workflow.as_posix()], hashlib.sha256(old_workflow).hexdigest())
+
+        result = self.update("--adopt")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.repo / workflow).read_bytes(), new_workflow)
+        self.assertEqual((self.repo / gate).read_bytes(), (self.source / gate).read_bytes())
 
     def test_customized_quality_workflow_taken_over_only_with_adopt_and_backup(self):
         wf = self._write_custom_ci()
@@ -442,12 +533,13 @@ class TestAdoptIndependentRepository(unittest.TestCase):
     def setUp(self):
         self.tmp = scratch_dir()
         self.repo = make_independent_repo(self.tmp / "independent")
+        self.source = updater_source_fixture(self.tmp / 'source')
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def update(self, *args: str, timeout: int = 300):
-        return run([sys.executable, str(UPDATER), "--from", str(REPO_ROOT),
+        return run([sys.executable, str(UPDATER), "--from", str(self.source),
                     "--target", str(self.repo), "--no-verify", *args],
                    cwd=self.repo, timeout=timeout)
 
@@ -460,6 +552,11 @@ class TestAdoptIndependentRepository(unittest.TestCase):
                     "docs/security/threat-model.md", "docs/testing/test-strategy.md",
                     ".claude/settings.json"):
             self.assertTrue((self.repo / rel).exists(), f"missing required file: {rel}")
+        routes = "agent-framework/canonical/references/apple-capability-routes.md"
+        self.assertEqual((self.repo / routes).read_bytes(), (self.source / routes).read_bytes())
+        method = "apple-data-sync/SKILL.md"
+        self.assertTrue((self.repo / "agent-framework/canonical/skills" / method).is_file())
+        self.assertFalse((self.repo / ".agents/skills" / method).exists())
         # paths cited by canonical sources that validate.py resolves
         for rel in ("docs/product/pov-scope.md", "docs/releases/release-checklist.md",
                     "docs/adr", "scripts/build.sh", "scripts/test.sh"):
@@ -666,13 +763,27 @@ class TestSourceTrust(UpdaterTestBase):
         resolved commit through AF_SOURCE_COMMIT so it is still recorded.
 
         Observed against the real v1.1.0 tag: source_commit came back None."""
-        sha = "deadbeefcafe1234567890abcdefdeadbeefcafe"
-        p = run([sys.executable, str(UPDATER), "--from", str(REPO_ROOT),
+        source = updater_source_fixture(self.tmp / "source")
+        with (source / "scripts/agent-framework/update-framework.py").open("a") as updater:
+            updater.write("\n# Simulated newer source updater\n")
+        subprocess.run(["git", "init", "-q"], cwd=source, check=True)
+        subprocess.run(["git", "add", "."], cwd=source, check=True)
+        subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t",
+                        "commit", "-qm", "source fixture"], cwd=source, check=True)
+        sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
+        p = run([sys.executable, str(UPDATER), "--from", str(source),
                  "--target", str(self.repo), "--no-verify", "--adopt"],
                 cwd=self.repo, env={"AF_SOURCE_COMMIT": sha}, timeout=300)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("re-executing", p.stdout)
         self.assertEqual(self.payload_manifest().get("source_commit"), sha,
                          "fetch provenance was dropped across the re-exec")
+        p = run([sys.executable, str(UPDATER), "--from", str(source),
+                 "--target", str(self.repo), "--no-verify"],
+                cwd=self.repo, env={"AF_SOURCE_COMMIT": "f" * 40}, timeout=300)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("does not match the source checkout HEAD", p.stdout)
+        self.assertEqual(self.payload_manifest().get("source_commit"), sha)
 
     def test_transport_helper_and_option_like_urls_are_refused(self):
         af = load_updater()
@@ -685,6 +796,89 @@ class TestSourceTrust(UpdaterTestBase):
                      "file:///tmp/r"):
             with self.subTest(url=good):
                 self.assertEqual(af.validate_url(good), good)
+
+
+class TestLegacyExports(UpdaterTestBase):
+    POLICY = "agent-framework/canonical/policies/autonomy-policy.md"
+    MANIFEST = "agent-framework/.framework-payload.json"
+
+    def git(self, root, *args):
+        return subprocess.check_output(["git", "-c", "user.email=t@t", "-c", "user.name=t",
+                                        "-c", "commit.gpgSign=false", *args], cwd=root, text=True).strip()
+
+    def setUp(self):
+        super().setUp()
+        self.source = self.tmp / "source"
+        policy = self.source / self.POLICY
+        policy.parent.mkdir(parents=True)
+        policy.write_text("Original export policy\n")
+        (self.source / "agent-framework/VERSION").write_text("1.1.4\n")
+        renderer = self.source / "scripts/agent-framework/render.py"
+        renderer.parent.mkdir(parents=True)
+        renderer.write_text("print('fixture render complete')\n")
+        # Older exports copied an upstream manifest whose version could match
+        # the Apple starter even though its policy bytes did not.
+        original_manifest = json.dumps({
+            "framework_version": "1.1.4", "source_commit": None,
+            "files": {"agent-framework/VERSION": hashlib.sha256(b"1.1.4\n").hexdigest(),
+                      self.POLICY: hashlib.sha256(b"Upstream policy\n").hexdigest()},
+        })
+        (self.source / self.MANIFEST).write_text(original_manifest)
+        self.git(self.source, "init", "-q")
+        self.git(self.source, "add", ".")
+        self.git(self.source, "commit", "-qm", "Legacy Apple Starter snapshot")
+        self.original = self.git(self.source, "rev-parse", "HEAD")
+        self.git(self.repo, "commit", "--amend", "-qm", f"Import Apple Starter {self.original[:12]}")
+        (self.repo / ".ios-foundation.json").write_text("{}\n")
+        for relative in (self.POLICY, self.MANIFEST, "agent-framework/VERSION"):
+            target = self.repo / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(self.source / relative, target)
+
+        policy.write_text("Updated source policy\n")
+        (self.source / "agent-framework/VERSION").write_text("1.1.5\n")
+        (self.source / self.MANIFEST).unlink()
+        self.git(self.source, "add", "-A")
+        self.git(self.source, "commit", "-qm", "Incoming Apple Starter update")
+
+    def update_legacy(self, *args):
+        return self.update("--from", str(self.source), "--skip-workflow-scaffolds", *args)
+
+    def assert_repeated_update(self, *, recovered):
+        for index in range(2):
+            result = self.update_legacy()
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual("Recovered original Apple Starter baseline" in result.stdout, recovered and index == 0)
+            self.assertEqual(self.payload_manifest()["export_commit"], self.original)
+            self.assertEqual(self.payload_manifest()["template"], "ios-starter")
+            self.assertEqual((self.repo / self.POLICY).read_bytes(), (self.source / self.POLICY).read_bytes())
+
+    def test_abbreviated_export_preserves_active_baseline_and_updates_twice(self):
+        current_policy = b"Policy installed by an earlier update\n"
+        (self.repo / self.POLICY).write_bytes(current_policy)
+        (self.repo / self.MANIFEST).write_text(json.dumps({
+            "framework_version": "1.1.4", "source_commit": None,
+            "files": {"agent-framework/VERSION": hashlib.sha256(b"1.1.4\n").hexdigest(),
+                      self.POLICY: hashlib.sha256(current_policy).hexdigest()},
+        }))
+        self.assert_repeated_update(recovered=False)
+
+    def test_same_version_inherited_manifest_recovers_trusted_snapshot(self):
+        nested = self.repo / "ios-native"
+        nested.mkdir()
+        for path in self.repo.iterdir():
+            if path not in (nested, self.repo / ".git"):
+                path.replace(nested / path.name)
+        self.repo = nested
+        policy = self.repo / self.POLICY
+        original = policy.read_bytes()
+        policy.write_text("Locally edited product policy\n")
+        refused = self.update_legacy("--dry-run")
+        self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+        self.assertIn(self.POLICY, refused.stdout)
+        self.assertEqual(policy.read_text(), "Locally edited product policy\n")
+        policy.write_bytes(original)
+        self.assert_repeated_update(recovered=True)
 
 
 class TestWriteContainment(UpdaterTestBase):
@@ -719,6 +913,28 @@ class TestWriteContainment(UpdaterTestBase):
         self.assertTrue(af.contained(self.repo / "agent-framework" / "new" / "f.md"))
         with self.assertRaises(af.Failed):
             af.contained(self.tmp / "elsewhere.md")
+
+    def test_staged_writes_and_rollback_ignore_preplanted_temp_symlinks(self):
+        af = load_updater()
+        af.set_target_root(self.repo)
+        journal = af.Journal()
+        af.set_journal(journal)
+        target = self.repo / "script.sh"
+        target.write_text("Original script\n")
+        target.chmod(0o751)
+        outside = self.tmp / "unrelated.txt"
+        outside.write_text("Unrelated file\n")
+        for name in (".script.sh.af-update-tmp", ".script.sh.af-update-rollback-tmp"):
+            (self.repo / name).symlink_to(outside)
+
+        af.write_file(target, b"Updated script\n")
+        self.assertEqual(target.read_bytes(), b"Updated script\n")
+        self.assertEqual(target.stat().st_mode & 0o777, 0o751)
+        self.assertEqual(outside.read_text(), "Unrelated file\n")
+        journal.rollback()
+        self.assertEqual(target.read_bytes(), b"Original script\n")
+        self.assertEqual(target.stat().st_mode & 0o777, 0o751)
+        self.assertEqual(outside.read_text(), "Unrelated file\n")
 
 
 class TestTransactionalUpdate(UpdaterTestBase):

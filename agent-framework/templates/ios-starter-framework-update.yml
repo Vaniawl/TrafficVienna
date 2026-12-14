@@ -1,0 +1,177 @@
+name: iOS Starter agent updates
+on:
+  schedule:
+    - cron: '17 6 * * 2'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ios-starter-framework-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: vars.IOS_STARTER_FRAMEWORK_UPDATES == 'true' && github.event.repository.private == true && github.repository != 'Vaniawl/ios-starter' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      tag: ${{ steps.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Install updater dependencies
+        run: python3 -m pip install --disable-pip-version-check PyYAML==6.0.2
+      - name: Verify source and prepare patch
+        id: prepare
+        env:
+          STARTER_DEPLOY_KEY: ${{ secrets.IOS_STARTER_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$STARTER_DEPLOY_KEY" || { echo 'Set IOS_STARTER_DEPLOY_KEY'; exit 1; }
+          work="$(mktemp -d "$RUNNER_TEMP/ios-starter.XXXXXXXX")"
+          trap 'rm -rf -- "$work"' EXIT
+          umask 077
+          printf '%s\n' "$STARTER_DEPLOY_KEY" > "$work/read-key"
+          unset STARTER_DEPLOY_KEY
+          cat > "$work/known_hosts" <<'HOST'
+          github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
+          HOST
+          remote='ssh://git@github.com/Vaniawl/ios-starter.git'
+          export GIT_SSH_COMMAND="ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=$work/known_hosts -i $work/read-key"
+          release="$(git ls-remote --tags --refs --sort=-version:refname "$remote" 'refs/tags/framework-v*' | awk '$2 ~ /^refs\/tags\/framework-v[0-9]+\.[0-9]+\.[0-9]+$/ && !found {sub(/^refs\/tags\//,"",$2); print $1, $2; found=1}')"
+          read -r announced tag <<< "$release"
+          [[ "$announced" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$tag" =~ ^framework-v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'No signed framework release tag found'; exit 1; }
+
+          git init -q "$work/source"
+          # Keep the signed release's ancestry for legacy export baseline recovery.
+          git -C "$work/source" fetch --quiet --no-tags "$remote" "refs/tags/$tag:refs/tags/$tag"
+          unset GIT_SSH_COMMAND
+          [[ "$(git -C "$work/source" rev-parse "refs/tags/$tag")" == "$announced" ]]
+          [[ "$(git -C "$work/source" cat-file -t "$announced")" == tag ]]
+          [[ "$(git -C "$work/source" cat-file tag "$announced" | sed '/^$/,$d; s/^tag //p; d')" == "$tag" ]]
+          rm -f -- "$work/read-key"
+          anchor="$GITHUB_WORKSPACE/agent-framework/trust/ios-starter-maintainer.asc"
+          grep -q '^-----BEGIN PGP PUBLIC KEY BLOCK-----$' "$anchor"
+          if grep -q 'PRIVATE KEY' "$anchor"; then exit 1; fi
+          export GNUPGHOME="$work/signing"
+          mkdir -m 700 "$GNUPGHOME"
+          gpg --batch --quiet --import "$anchor"
+          git -C "$work/source" verify-tag "$tag"
+          export AF_SOURCE_COMMIT="$(git -C "$work/source" rev-parse "$tag^{commit}")"
+          git -C "$work/source" checkout -q --detach "$AF_SOURCE_COMMIT"
+          [[ "$(cat "$work/source/agent-framework/VERSION")" == "${tag#framework-v}" ]]
+          export AF_TEMPLATE_URL='https://github.com/Vaniawl/ios-starter.git'
+          export PYTHONDONTWRITEBYTECODE=1
+          updated=0
+          for workspace in . ios-native; do
+            if [[ ! -d "$workspace/agent-framework/canonical" || -f "$workspace/agent-framework/.framework-source" ]]; then
+              continue
+            fi
+            python3 - "${tag#framework-v}" "$workspace/agent-framework/VERSION" <<'PYVERSION'
+          import json, os, re, sys
+          from pathlib import Path
+
+          def version(text):
+              if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", text):
+                  raise SystemExit("Invalid framework version")
+              return tuple(map(int, text.split(".")))
+
+          incoming = version(sys.argv[1])
+          installed_path = Path(sys.argv[2])
+          installed = version(installed_path.read_text().strip())
+          if incoming < installed:
+              raise SystemExit("Refusing to downgrade the installed framework")
+          manifest = installed_path.with_name(".framework-payload.json")
+          if incoming == installed and manifest.is_file():
+              prior = json.loads(manifest.read_text())
+              pinned = prior.get("source_commit")
+              if (prior.get("source_url") == os.environ["AF_TEMPLATE_URL"] and pinned
+                      and pinned != os.environ["AF_SOURCE_COMMIT"]):
+                  raise SystemExit("Refusing to replace an installed version with a different commit")
+          PYVERSION
+            python3 "$workspace/scripts/agent-framework/update-framework.py" \
+              --from "$work/source" --target "$workspace" --no-verify --skip-workflow-scaffolds
+            updated=1
+          done
+          test "$updated" -eq 1 || { echo 'No eligible Apple framework workspace found'; exit 1; }
+          git add -A
+          if git diff --cached --quiet; then
+            echo 'Framework is already current.'
+            exit 0
+          fi
+          git diff --cached --binary --no-ext-diff > "$RUNNER_TEMP/ios-starter.patch"
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.prepare.outputs.tag != ''
+        with:
+          name: ios-starter-framework-patch
+          path: ${{ runner.temp }}/ios-starter.patch
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: prepare
+    if: needs.prepare.outputs.tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ios-starter-framework-patch
+          path: ${{ runner.temp }}/ios-starter-patch
+      - name: Apply reviewed-source patch
+        run: |
+          set -euo pipefail
+          git apply --index -- "$RUNNER_TEMP/ios-starter-patch/ios-starter.patch"
+          git diff --cached --quiet -- .github/workflows ios-native/.github/workflows
+      - name: Propose the framework update
+        env:
+          GH_TOKEN: ${{ secrets.AF_UPDATE_TOKEN || github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^framework-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          remote="https://github.com/$GITHUB_REPOSITORY.git"
+          auth_git=(git -c credential.helper= -c 'credential.helper=!gh auth git-credential')
+          default="$(gh api "repos/$GITHUB_REPOSITORY" --jq '.default_branch')"
+          actual="$("${auth_git[@]}" ls-remote "$remote" "refs/heads/$default" | cut -f1)"
+          [[ "$GITHUB_REF" == "refs/heads/$default" && "$actual" == "$GITHUB_SHA" && "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          prefix="ios-starter/$RELEASE_TAG-"
+          branch="$prefix${GITHUB_SHA:0:12}"
+          opened="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --base "$default" --limit 100 --json number,headRefName,isCrossRepository)"
+          already_open="$(jq -r --arg prefix "$prefix" 'map(select((.isCrossRepository | not) and (.headRefName | startswith($prefix)))) | .[0].number // empty' <<< "$opened")"
+          if [[ -n "$already_open" ]]; then
+            echo "PR #$already_open already proposes this framework release."
+            exit 0
+          fi
+          existing="$(gh pr list --repo "$GITHUB_REPOSITORY" --state all --head "$branch" --base "$default" --json number --jq '.[0].number // empty')"
+          if [[ -n "$existing" ]]; then
+            echo "PR #$existing already records this updated revision."
+            exit 0
+          fi
+          git -c core.hooksPath=/dev/null -c user.name='ios-starter[bot]' -c user.email='ios-starter@users.noreply.github.com' \
+            commit -m "iOS Starter agent framework ${RELEASE_TAG#framework-v}"
+          old="$("${auth_git[@]}" ls-remote "$remote" "refs/heads/$branch" | cut -f1)"
+          if [[ -n "$old" ]]; then
+            "${auth_git[@]}" fetch --depth=1 "$remote" "refs/heads/$branch"
+            [[ "$(git rev-parse 'FETCH_HEAD^{tree}')" == "$(git rev-parse 'HEAD^{tree}')" ]]
+          else
+            "${auth_git[@]}" push "$remote" "HEAD:refs/heads/$branch"
+          fi
+          gh pr create --repo "$GITHUB_REPOSITORY" --base "$default" --head "$branch" \
+            --title "iOS Starter agent framework ${RELEASE_TAG#framework-v}" \
+            --body "Prepared from the signed Vaniawl/ios-starter tag $RELEASE_TAG. Review the framework changes and run application CI before merging."
