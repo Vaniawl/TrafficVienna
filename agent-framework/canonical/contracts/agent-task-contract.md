@@ -23,7 +23,7 @@ task:
   validation_commands: []  # commands the agent runs and reports with output
   stopping_condition: ""   # when the agent must stop, even if unfinished
   task_weight: ""          # trivial | light | standard | heavy
-  model_class: ""          # legacy metadata only; model inherits user settings
+  model_class: ""          # legacy metadata only. Select runtime models under the delegation policy.
   may_delegate: false      # subagent delegation allowed only if true
 ```
 

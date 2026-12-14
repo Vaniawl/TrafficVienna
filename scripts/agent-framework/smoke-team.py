@@ -60,6 +60,12 @@ def run_bounded(command: list[str], timeout: float, cwd: Path | None = None):
         stop_process_group(process)
 
 
+def project_trust_override(fixture: Path) -> str:
+    # Codex's dotted CLI overrides do not support quoted project paths as keys.
+    path_key = json.dumps(str(fixture), ensure_ascii=False)
+    return f'projects={{{path_key}={{trust_level="trusted"}}}}'
+
+
 def run_appserver(cli: str, fixture: Path, prompt: str | None, timeout: int,
                   queries: list[dict] | None = None, read_only: bool = False) -> subprocess.CompletedProcess:
     """Raw transport, or read-only session queries without a model turn.
@@ -67,8 +73,7 @@ def run_appserver(cli: str, fixture: Path, prompt: str | None, timeout: int,
     Query responses may contain private configuration. Callers must redact them;
     never persist or print this transport's raw query responses.
     """
-    command = [cli, "app-server", "--stdio", "--strict-config", "-c",
-               f'projects.{json.dumps(str(fixture))}.trust_level="trusted"']
+    command = [cli, "app-server", "--stdio", "--strict-config", "-c", project_trust_override(fixture)]
     process = subprocess.Popen(command, cwd=fixture, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, text=True, start_new_session=True)
     messages = queue.Queue()
@@ -189,7 +194,8 @@ def collaboration_items(events: list[dict]) -> list[dict]:
             items.append({"id": item["id"], "type": "collabAgentToolCall", "tool": "spawnAgent", "status": "completed",
                           "receiverThreadIds": [item["agentThreadId"]], "agentPath": item.get("agentPath"),
                           "model": args.get("model"), "reasoningEffort": args.get("reasoning_effort"),
-                          "agentType": args.get("agent_type"), "evidence_source": "subAgentActivity"})
+                          "agentType": item.get("agentType") or args.get("agent_type"),
+                          "evidence_source": "subAgentActivity"})
         if event.get("method") == "turn/completed":
             params = event.get("params", {})
             turn = params.get("turn", {})
@@ -201,6 +207,20 @@ def collaboration_items(events: list[dict]) -> list[dict]:
 
 
 def verify_events(events: list[dict], markers: list[str], role_markers: dict[str, str] | None = None, review_markers: tuple[str, str] | None = None) -> dict:
+    def agent_type_of(item):
+        return item.get("agentType") or item.get("agent_type")
+
+    def role_of(item):
+        agent_type = agent_type_of(item)
+        if agent_type and agent_type != "default":
+            return agent_type
+        # A generic adapter names the task after the canonical role and supplies
+        # its instructions explicitly. This fallback does not prove named discovery.
+        path = item.get("agentPath")
+        if path:
+            return path.rsplit("/", 1)[-1].replace("_", "-")
+        return agent_type or "unknown"
+
     items = collaboration_items(events)
     spawned = [item for item in items if item.get("tool") in ("spawn_agent", "spawnAgent")
                and item.get("status") in ("completed", "success")]
@@ -233,15 +253,11 @@ def verify_events(events: list[dict], markers: list[str], role_markers: dict[str
     if role_markers:
         role_propagated = all(any(
             marker in str(completed_workers.get(worker, ""))
-            for item in spawned if (str(item.get("agentPath", "")).rsplit("/", 1)[-1].replace("_", "-") == role
-                                    or item.get("agentType", item.get("agent_type")) == role)
+            for item in spawned if role_of(item) == role
             for worker in item.get("receiver_thread_ids", item.get("receiverThreadIds", [])) if worker in completed_ids)
             for role, marker in role_markers.items())
     # Certify the actual author -> reviewer order, including retries. A QA or
     # unrelated worker completing first cannot stand in for the implementation.
-    def role_of(item):
-        path = str(item.get("agentPath", ""))
-        return path.rsplit("/", 1)[-1].replace("_", "-") if path else item.get("agentType")
     author_ids = {worker for item in spawned if role_of(item) == "implementation-engineer"
                   for worker in item.get("receiver_thread_ids", item.get("receiverThreadIds", []))}
     if review_markers is None and len(markers) >= 2:
@@ -285,9 +301,8 @@ def verify_events(events: list[dict], markers: list[str], role_markers: dict[str
                                for worker in item.get("receiver_thread_ids", item.get("receiverThreadIds", [])))]
     sequential_review = bool(author_ids and author_terminals and reviewer_spawns and
                              any(index > max(author_terminals + author_spawns) for index in reviewer_spawns))
-    observed_roles = sorted({str(item.get("agentPath", "")).rsplit("/", 1)[-1].replace("_", "-")
-                             if item.get("agentPath") else (item.get("agentType") or item.get("agent_type") or "unknown")
-                             for item in spawned})
+    observed_roles = sorted({role_of(item) for item in spawned})
+    observed_agent_types = {agent_type_of(item) for item in spawned} - {None}
     return {"real_spawn": bool(spawned), "real_wait": bool(waited), "turn_completed": completed,
             "workers_completed": bool(receiver_ids) and receiver_ids <= completed_ids and not bool(receiver_ids & failed_workers),
             "completed_worker_ids": sorted(completed_ids), "failed_worker_ids": sorted(failed_workers & receiver_ids),
@@ -300,7 +315,7 @@ def verify_events(events: list[dict], markers: list[str], role_markers: dict[str
             "spawned_receiver_ids": sorted(receiver_ids), "independent_review_sequence": sequential_review,
             "tools_observed": sorted({item.get("tool", "") for item in items}),
             "roles_observed": observed_roles,
-            "agent_types_observed": sorted({item.get("agentType") for item in spawned if item.get("agentType")})}
+            "agent_types_observed": sorted(observed_agent_types)}
 
 
 def contract(role: str, task: str, owned: str, mode: str) -> str:
@@ -391,8 +406,7 @@ def run_case(source: Path, scenario: str, timeout: int, artifact_dir: Path | Non
         else:
             prompt += (" If the tool exposes task_name rather than agent_type, try task_name equal to the exact named role ID "
                        "without loading specialist instructions yourself. Report unavailable native role selection accurately.")
-        command = [cli, "--no-daemon", "-a", "never", "-c",
-                   f'projects.{json.dumps(str(fixture))}.trust_level="trusted"',
+        command = [cli, "--no-daemon", "-a", "never", "-c", project_trust_override(fixture),
                    "exec", "--strict-config", "--sandbox", "workspace-write", "--json", "--cd", str(fixture), prompt]
         try:
             result = run_appserver(cli, fixture, prompt, timeout) if transport == "app-server" else run_bounded(command, timeout)

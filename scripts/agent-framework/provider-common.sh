@@ -2,10 +2,11 @@
 # Shared shim helpers. Shim contract (see run-autonomous-session.py):
 #   env in:  AF_PROMPT_FILE AF_SESSION_REF AF_MODEL AF_WORKDIR AF_PHASE
 #            AF_NETWORK_MODE AF_COMMAND_MODE AF_DRY_RUN AF_SIM_EXIT AF_LOG_FILE
+#            AF_REASONING_EFFORT AF_INDEPENDENT_REVIEW (Codex only)
 #            AF_CALL_TIMEOUT_SECONDS (optional; default 7200 — shim-level hard bound
 #            on the provider CLI, defense in depth under the supervisor's watchdog)
 #   stdout:  last non-empty line = one JSON object:
-#            {"session_ref":str|null,"text":str,"cost_usd":num,"tokens":int,"exit_kind":
+#            {"session_ref":str|null,"text":str,"cost_usd":num|null,"tokens":int|null,"exit_kind":
 #             "completed"|"context-exhausted"|"crashed"|"timeout"}
 # Provider raw output is exchanged via a temp file, never via the environment
 # (large outputs would exceed the kernel per-env-string limit and crash the
@@ -21,6 +22,8 @@ af_dry_run_response() {
   [[ -z "$ref" ]] && ref="dry-$(basename "${AF_PROMPT_FILE}" | tr -dc '0-9')"
   python3 - "$ref" "$exit_kind" "${AF_PHASE:-?}" "${AF_DRYRUN_OMIT_EVIDENCE:-0}" "${AF_DRYRUN_OMIT_PHASE_RESULT:-0}" "${AF_DRYRUN_FABRICATE_EVIDENCE:-0}" "${AF_DRYRUN_EMIT_BLOCKER:-0}" <<'PY'
 import json, sys
+import os
+from pathlib import Path
 ref, exit_kind, phase, omit, omit_pr, fabricate, blocker = sys.argv[1:8]
 text = f"SIMULATED {phase}\nEVIDENCE: dry-run simulated check => ok\nPHASE_RESULT: ok\n"
 if omit == "1":  # evals: a session that claims completion without evidence
@@ -33,6 +36,11 @@ if blocker == "1" and phase in ("IMPLEMENT", "VERIFY", "REVIEW"):
     # evals: task phases block -> blocked-all-tasks stop path (KF-M10 / E26).
     # DISCOVER/PLAN stay ok so the run reaches task selection.
     text = f"SIMULATED {phase}\nBLOCKER: needs-decision: simulated blocking condition\nPHASE_RESULT: blocked\n"
+if phase == "INDEPENDENT_REVIEW":
+    prompt = Path(os.environ["AF_PROMPT_FILE"]).read_text(encoding="utf-8")
+    revision = next(line.removeprefix("Review revision: ") for line in prompt.splitlines()
+                    if line.startswith("Review revision: "))
+    text = json.dumps({"revision": revision, "verdict": "approved", "findings": []})
 if exit_kind != "completed":
     text = f"SIMULATED {phase} (interrupted)\n"
 print(json.dumps({"session_ref": ref, "text": text, "cost_usd": 0.01,
@@ -68,21 +76,28 @@ af_require_cli_version() {
   # shim's argv contract is version-specific (e.g. `codex exec resume` options), an
   # installed CLI outside the tested series must fail VISIBLY before any provider
   # invocation — a warning-and-continue path is not sufficient. Deliberate pilot
-  # override: AF_ACCEPT_UNSUPPORTED_CLI=1 (recorded loudly on stderr).
-  local cli="$1" tested="$2" installed
+  # override for direct shim invocation: AF_ACCEPT_UNSUPPORTED_CLI=1 (recorded
+  # loudly on stderr). The supervisor's curated environment drops this override.
+  local cli="$1" installed supported="" series version_series=""
+  shift
   installed="$(af_with_timeout_secs 10 "$cli" --version </dev/null 2>/dev/null | head -1 || echo unknown)"
-  if [[ "$installed" == *"$tested"* ]]; then
-    return 0
+  if [[ "$installed" =~ (^|[^0-9.])([0-9]+)\.([0-9]+)\.[0-9]+([^0-9.]|$) ]]; then
+    version_series="${BASH_REMATCH[2]}.${BASH_REMATCH[3]}"
   fi
+  for series in "$@"; do
+    [[ "$version_series" == "$series" ]] && return 0
+    supported="${supported:+$supported, }$series.x"
+  done
   if [[ "${AF_ACCEPT_UNSUPPORTED_CLI:-0}" == "1" ]]; then
-    echo "WARN: $cli version '$installed' is outside the tested series '$tested' —" \
+    echo "WARN: $cli version '$installed' is outside the tested series '$supported' —" \
          "continuing ONLY because AF_ACCEPT_UNSUPPORTED_CLI=1 was set explicitly" >&2
     return 0
   fi
   echo "provider shim: REFUSED — installed $cli version '$installed' is not in the" \
-       "supported series '$tested.x'. The command construction (including resume" \
-       "argv) is verified against that series only. Install a supported version or" \
-       "set AF_ACCEPT_UNSUPPORTED_CLI=1 to accept the risk for an attended pilot." >&2
+       "supported series '$supported'. The command construction (including resume" \
+       "argv) is verified against those series only. Install a supported version." \
+       "For an attended direct shim pilot only, set AF_ACCEPT_UNSUPPORTED_CLI=1;" \
+       "the supervisor does not forward that override." >&2
   exit 2
 }
 

@@ -7,6 +7,7 @@ test keeps that limitation explicit while pinning the portable validation slice.
 from __future__ import annotations
 
 import copy
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -16,11 +17,8 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "quality.yml"
-IS_TEMPLATE_SOURCE = (REPO_ROOT / "agent-framework/.framework-source").is_file() or (
-    (REPO_ROOT / "scripts/bootstrap.py").is_file()
-    and not (REPO_ROOT / ".project-initialized").exists()
-    and not (REPO_ROOT / ".project-initialized").is_symlink()
-)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _helpers import IS_TEMPLATE_SOURCE
 
 
 def assert_windows_framework_contract(workflow: dict) -> None:
@@ -31,14 +29,14 @@ def assert_windows_framework_contract(workflow: dict) -> None:
     assert "permissions" not in job
 
     steps = job["steps"]
-    assert steps[0].get("uses") == "actions/checkout@v4"
+    assert re.fullmatch(r"actions/checkout@[0-9a-f]{40}", steps[0].get("uses", ""))
     setup_python = next(step for step in steps
-                        if step.get("uses") == "actions/setup-python@v5")
+                        if re.fullmatch(r"actions/setup-python@[0-9a-f]{40}", step.get("uses", "")))
     assert setup_python["with"]["python-version"] == "3.12"
     for step in steps:
         if "uses" in step:
             assert step["uses"].startswith("actions/")
-            assert "@v" in step["uses"]
+            assert re.search(r"@[0-9a-f]{40}$", step["uses"])
     run_steps = [step for step in steps if "run" in step]
     assert run_steps and all(step.get("shell") == "pwsh" for step in run_steps)
     commands = "\n".join(step["run"] for step in run_steps)

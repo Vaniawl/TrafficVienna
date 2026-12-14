@@ -221,8 +221,9 @@ def preflight(root: Path, native_probe: bool = False, session_probe: bool = Fals
                            "reasoning": "overridden" if "model_reasoning_effort" in data else "inherited"})
         except (ValueError, OSError) as exc:
             errors.append(str(exc))
-    if not agents or "orchestrator" not in names:
-        errors.append("named orchestrator is missing")
+    expected_roles = {path.stem for path in (root / "agent-framework/canonical/roles").glob("*.yaml")}
+    for name in sorted((expected_roles | {"orchestrator"}) - names):
+        errors.append(f"missing named agent: {name}")
     checks["agents"] = {"status": "FAIL" if len(errors) > agent_errors else "PASS",
                         "discovery": "structural only; native discovery requires live smoke", "roles": agents}
     skills = [p.parent.name for p in sorted((root / ".agents/skills").glob("*/SKILL.md"))]
@@ -232,17 +233,24 @@ def preflight(root: Path, native_probe: bool = False, session_probe: bool = Fals
     codex = shutil.which("codex")
     version = probe([codex, "--version"], root) if codex else {"status": "UNAVAILABLE"}
     checks["cli"] = {"status": version["status"], "version": version.get("stdout", "").strip()}
+    shim = Path(__file__).resolve().with_name("provider-codex.sh")
+    compatible = probe(["bash", str(shim), "--check-compatibility"], root) if codex and shim.is_file() else {}
+    checks["supervised_cli"] = {"status": "FAIL" if compatible.get("exit_code") else compatible.get("status", "UNAVAILABLE"),
+                                "scope": "allowlisted version and initial/resume CLI argument parsing; no model invocation"}
     checks["session_tools"] = session_inventory(codex, root) if session_probe and codex else {
         "status": "NOT RUN", "command": "--session-probe", "scope": "configured access is not session tool availability"}
     if native_probe and codex:
         prompt = probe([codex, "debug", "prompt-input", "Read-only team preflight"], root)
         # Do not expose personal instructions, paths, tokens, or MCP configuration.
         rendered = prompt.get("stdout", "")
-        coordinator_loaded = ("Coordinator entrypoint" in rendered and "Act as `orchestrator`" in rendered
-                              and "agent-framework/canonical/skills/apple-team/SKILL.md" in rendered)
+        coordinator_loaded = all(marker in rendered for marker in (
+            "## Agent entrypoint",
+            "Act as `orchestrator`",
+            "Before any work, read `agent-framework/canonical/operating-instructions.md`.",
+        ))
         checks["main_context"] = {"status": ("PASS" if coordinator_loaded else "FAIL") if prompt["status"] == "PASS" else prompt["status"],
                                   "coordinator_loaded": coordinator_loaded,
-                                  "note": "local prompt inspection; no inference or delegation"}
+                                  "note": "AGENTS.md entrypoint observed in the local prompt; no inference, role loading, or delegation"}
     else:
         checks["main_context"] = {"status": "NOT RUN", "command": "--native-probe"}
     xcode = shutil.which("xcodebuild")

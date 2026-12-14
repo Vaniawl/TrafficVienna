@@ -104,6 +104,8 @@ def split_frontmatter(text: str) -> str | None:
 def check_structure():
     required = [
         CANON / "core-instructions.md",
+        CANON / "operating-instructions.md",
+        FRAMEWORK_DIR / "CONTEXT.md",
         *(CANON / "policies" / f"{n}.md" for n in
           ("autonomy-policy", "delegation-policy", "evidence-policy", "research-policy",
            "scope-control-policy", "security-policy")),
@@ -194,7 +196,7 @@ def check_roles() -> set[str]:
     return ids
 
 
-def check_skills() -> set[str]:
+def check_skills(omitted: frozenset[str] = frozenset()) -> set[str]:
     dirs = {p.name for p in (CANON / "skills").iterdir() if p.is_dir()}
     for name in sorted(dirs):
         skill_md = CANON / "skills" / name / "SKILL.md"
@@ -222,8 +224,9 @@ def check_skills() -> set[str]:
             err(f"{rel}: SKILL.md exceeds 500 lines (open-spec guidance)")
     cat = yaml.safe_load((FRAMEWORK_DIR / "catalogs" / "skill-catalog.yaml").read_text(encoding="utf-8"))
     cat_ids = {s["id"] for s in cat["skills"]}
-    if cat_ids != dirs:
-        err(f"skill-catalog.yaml out of sync: only-in-catalog={sorted(cat_ids - dirs)}, only-in-dirs={sorted(dirs - cat_ids)}")
+    missing = cat_ids - dirs - omitted
+    if missing or dirs - cat_ids:
+        err(f"skill-catalog.yaml out of sync: only-in-catalog={sorted(missing)}, only-in-dirs={sorted(dirs - cat_ids)}")
     default = set(cat.get("default_install", []))
     bad_defaults = default - dirs
     if bad_defaults:
@@ -236,7 +239,7 @@ def check_skills() -> set[str]:
         if flag is not None and bool(flag) != (s["id"] in default):
             err(f"skill-catalog.yaml: {s['id']}.default_install={flag} contradicts the "
                 f"top-level default_install list")
-    return cat_ids
+    return cat_ids - (omitted - dirs)
 
 
 def check_role_skill_refs(skill_ids: set[str]):
@@ -386,12 +389,14 @@ DOMAIN_SKILL_DELEGATION_PHRASES = (
 )
 
 
-def check_domain_skill_research_delegation():
+def check_domain_skill_research_delegation(omitted: frozenset[str] = frozenset()):
     cat = yaml.safe_load((FRAMEWORK_DIR / "catalogs" / "skill-catalog.yaml").read_text(encoding="utf-8"))
     for s in cat["skills"]:
         if s.get("kind") != "domain":
             continue
         skill_md = CANON / "skills" / s["id"] / "SKILL.md"
+        if s["id"] in omitted and not skill_md.parent.exists():
+            continue
         text = read_text_checked(skill_md, "domain-skill research delegation")
         if text is None:
             continue
@@ -427,15 +432,19 @@ def check_canonical_paths():
                     err(f"{rel}: cites nonexistent path `{token}`")
 
 
-def check_generated_artifacts():
+def check_generated_artifacts(providers: tuple[str, ...]) -> bool:
     """Parse gate (review findings KF-B01/CXR-001/CXR-018): every generated artifact
     must be loadable by a standards-compliant parser. This is the single check that
-    prevents the invalid-generated-artifact defect class from shipping green."""
-    claude_agents = sorted((REPO_ROOT / ".claude" / "agents").glob("*.md"))
-    opencode_agents = sorted((REPO_ROOT / ".opencode" / "agents").glob("*.md"))
-    if not claude_agents:
-        warn(".claude/agents/ has no generated agents (run render.py)")
-    for f in claude_agents + opencode_agents:
+    prevents the invalid-generated-artifact defect class from shipping green.
+    Return whether the manifest records an installed OpenCode adapter."""
+    markdown_agents = []
+    if "claude" in providers:
+        markdown_agents = sorted((REPO_ROOT / ".claude" / "agents").glob("*.md"))
+        if not markdown_agents:
+            warn(".claude/agents/ has no generated agents (run render.py)")
+    if "opencode" in providers:
+        markdown_agents.extend(sorted((REPO_ROOT / ".opencode" / "agents").glob("*.md")))
+    for f in markdown_agents:
         rel = f.relative_to(REPO_ROOT)
         fm_text = split_frontmatter(f.read_text(encoding="utf-8"))
         if fm_text is None:
@@ -448,7 +457,8 @@ def check_generated_artifacts():
             continue
         if not isinstance(fm, dict) or not str(fm.get("description", "")).strip():
             err(f"{rel}: frontmatter must be a mapping with a non-empty description")
-    for f in sorted((REPO_ROOT / ".codex").rglob("*.toml")):
+    codex_files = sorted((REPO_ROOT / ".codex").rglob("*.toml")) if "codex" in providers else []
+    for f in codex_files:
         rel = f.relative_to(REPO_ROOT)
         try:
             data = tomllib.loads(f.read_text(encoding="utf-8"))
@@ -458,11 +468,17 @@ def check_generated_artifacts():
                         err(f"{rel}: named Codex agent requires a non-empty {key}")
         except tomllib.TOMLDecodeError as e:
             err(f"{rel}: invalid TOML: {e}")
+    managed_opencode = False
     for name in ("opencode.json", "agent-framework/generated-manifest.json"):
         p = REPO_ROOT / name
         if p.exists():
             try:
-                json.loads(p.read_text(encoding="utf-8"))
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if p.name == "generated-manifest.json" and isinstance(data, dict):
+                    files = data.get("files")
+                    managed_opencode = isinstance(files, dict) and any(
+                        rel == "opencode.json" or rel.startswith(".opencode/") for rel in files
+                    )
             except json.JSONDecodeError as e:
                 err(f"{name}: invalid JSON: {e}")
     for p in sorted((FRAMEWORK_DIR / "design-system" / "tokens").glob("*.json")):
@@ -473,7 +489,7 @@ def check_generated_artifacts():
     # Kimi permission profile: the embedded TOML block must parse and use only the
     # documented [[permission.rules]] schema (review finding KF-H02).
     readme = REPO_ROOT / ".kimi-code" / "README.md"
-    if readme.exists():
+    if "kimi" in providers and readme.exists():
         m = re.search(r"```toml\n(.*?)```", readme.read_text(encoding="utf-8"), re.S)
         if not m:
             err(".kimi-code/README.md: permission profile TOML block missing")
@@ -496,13 +512,14 @@ def check_generated_artifacts():
                         err(f".kimi-code/README.md: required deny rule missing: {req}")
             except tomllib.TOMLDecodeError as e:
                 err(f".kimi-code/README.md: profile TOML invalid: {e}")
+    return managed_opencode
 
 
-def check_permission_pinning():
+def check_permission_pinning(providers: tuple[str, ...], managed_opencode: bool):
     """Security-critical permission surfaces are pinned: removing or weakening a
     required rule fails validation (review finding CXR-013/KF-H12, KF-L01)."""
     sp = REPO_ROOT / ".claude" / "settings.json"
-    text = read_text_checked(sp, "permission pinning")
+    text = read_text_checked(sp, "permission pinning") if "claude" in providers or sp.exists() else None
     if text is not None:
         try:
             settings = json.loads(text)
@@ -525,11 +542,17 @@ def check_permission_pinning():
     if oc.exists():
         try:
             cfg = json.loads(oc.read_text(encoding="utf-8"))
-            bash = ((cfg.get("permission") or {}).get("bash")) or {}
+            if not isinstance(cfg, dict):
+                err("opencode.json: configuration must be a JSON object")
+                return
+            if "opencode" not in providers and not managed_opencode and "permission" not in cfg:
+                return
+            permission = cfg.get("permission", {})
+            bash = permission.get("bash", {}) if isinstance(permission, dict) else {}
             for pat in REQUIRED_OPENCODE_BASH_DENY:
-                if bash.get(pat) != "deny":
+                if not isinstance(bash, dict) or bash.get(pat) != "deny":
                     err(f"opencode.json: required bash deny missing or weakened: {pat!r}")
-            if (cfg.get("permission") or {}).get("external_directory") == "allow":
+            if isinstance(permission, dict) and permission.get("external_directory") == "allow":
                 err("opencode.json: external_directory must not be a blanket allow")
         except json.JSONDecodeError:
             pass  # already reported by the parse gate
@@ -564,8 +587,63 @@ def check_adapter_docs():
                 err(f"providers/{prov}/adapter.yaml does not document render target {needle!r}")
 
 
-def check_managed_files():
-    for name in ("AGENTS.md", "CLAUDE.md"):
+def check_context_navigation():
+    """Extraction must retain mandatory rules and a contract for every workflow."""
+    route = "Before any work, read `agent-framework/canonical/operating-instructions.md`."
+    navigation = read_text_checked(FRAMEWORK_DIR / "CONTEXT.md", "context navigation")
+    for path in (CANON / "core-instructions.md", REPO_ROOT / "AGENTS.md"):
+        text = read_text_checked(path, "context navigation")
+        if text is not None and route not in text:
+            err(f"{path.relative_to(REPO_ROOT)}: mandatory operating-instructions route missing")
+    for workflow in sorted((CANON / "workflows").glob("*/WORKFLOW.md")):
+        contract = workflow.with_name("CONTEXT.md")
+        relative = contract.relative_to(FRAMEWORK_DIR).as_posix()
+        if navigation is not None and f"]({relative})" not in navigation:
+            err(f"agent-framework/CONTEXT.md: workflow route missing: {relative}")
+        text = read_text_checked(contract, "workflow context")
+        if text is not None:
+            for heading in ("## Inputs", "## Process", "## Outputs", "## Human and independent gates"):
+                if heading not in text:
+                    err(f"{contract.relative_to(REPO_ROOT)}: missing {heading}")
+            if "[WORKFLOW.md](WORKFLOW.md)" not in text:
+                err(f"{contract.relative_to(REPO_ROOT)}: authoritative workflow link missing")
+
+    # Reusable delivery is file-driven. Keep generic framework validation independent
+    # of Apple project paths, while enforcing the shipped stage contracts/handoffs.
+    from _markdown import local_links
+    template = FRAMEWORK_DIR / 'templates/task-folder'
+    stages = ('01-scope', '02-design', '03-build', '04-verify')
+    entry = read_text_checked(template / 'CONTEXT.md', 'task template')
+    for index, stage in enumerate(stages):
+        contract = template / stage / 'CONTEXT.md'
+        text = read_text_checked(contract, 'delivery stage')
+        relative = contract.relative_to(REPO_ROOT)
+        if entry is not None and f']({stage}/CONTEXT.md)' not in entry:
+            err(f'task template: missing stage route: {stage}')
+        if not (contract.parent / 'output/.gitkeep').is_file():
+            err(f'{relative}: missing fresh output/.gitkeep')
+        if text is None:
+            continue
+        if len(text.splitlines()) >= 80:
+            err(f'{relative}: context must be under 80 lines')
+        for heading in ('## Inputs', '## Process', '## Outputs', '## Audit', '## Checkpoints'):
+            if heading not in text.splitlines():
+                err(f'{relative}: missing {heading}')
+        inputs = text.split('## Inputs', 1)[-1].split('\n## ', 1)[0]
+        if not any('scope' in line.lower() and '|' in line for line in inputs.splitlines()):
+            err(f'{relative}: Inputs needs a scoped table')
+        targets = {(contract.parent / path).resolve()
+                   for _, _, _, path in local_links(inputs)}
+        if index and (template / stages[index - 1] / 'output').resolve() not in targets:
+            err(f'{relative}: missing preceding stage output input')
+        for target in targets:
+            for later in stages[index:]:
+                if target.is_relative_to((template / later).resolve()):
+                    err(f'{relative}: stage input must point backward: {later}')
+
+
+def check_managed_files(providers: tuple[str, ...]):
+    for name in (("AGENTS.md", "CLAUDE.md") if "claude" in providers else ("AGENTS.md",)):
         text = read_text_checked(REPO_ROOT / name, "managed files")
         if text is None:
             continue
@@ -682,7 +760,7 @@ def check_secrets():
 def check_markdown_links():
     """Validate framework-owned resources without auditing unrelated adopter docs."""
     roots = [FRAMEWORK_DIR / 'canonical', FRAMEWORK_DIR / 'templates']
-    documents = set()
+    documents = {FRAMEWORK_DIR / 'CONTEXT.md'}
     for root in roots:
         if root.exists():
             documents.update(root.rglob('*.md'))
@@ -711,20 +789,29 @@ def check_markdown_links():
 
 
 def main() -> int:
+    from _project import COMPACT_OMITTED_SKILLS, PROVIDERS, compact_export, provider_options
+
+    try:
+        providers = provider_options() or PROVIDERS
+        omitted_skills = COMPACT_OMITTED_SKILLS if compact_export() else frozenset()
+    except ValueError as error:
+        print(f"ERROR {error}")
+        return 1
     check_structure()
     role_ids = check_roles()
-    skill_ids = check_skills()
+    skill_ids = check_skills(omitted_skills)
     check_role_skill_refs(skill_ids)
     check_markdown_links()
     check_personas()
     check_workflows(role_ids)
     check_matrix()
-    check_domain_skill_research_delegation()
+    check_domain_skill_research_delegation(omitted_skills)
     check_canonical_paths()
-    check_generated_artifacts()
-    check_permission_pinning()
+    managed_opencode = check_generated_artifacts(providers)
+    check_permission_pinning(providers, managed_opencode)
     check_adapter_docs()
-    check_managed_files()
+    check_managed_files(providers)
+    check_context_navigation()
     check_schemas()
     check_team_options()
     check_secrets()

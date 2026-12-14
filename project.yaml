@@ -21,6 +21,7 @@ agent_framework:
   team:
     default_mode: advise
     max_parallel_workers: 3
+    codex_model_routing: true
   opencode:
     preserve_project_config: true
     role_aliases:

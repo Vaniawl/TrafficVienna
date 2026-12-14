@@ -13,6 +13,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 import uuid
@@ -117,6 +118,52 @@ class TestWorktreeGate(unittest.TestCase):
             self._refused(real_cfg(run_id="wt-dirty"), "not clean")
         finally:
             marker.unlink()
+
+    def test_run_state_outside_worktree_before_any_provider_probe_or_checkpoint_access(self):
+        with tempfile.TemporaryDirectory() as temp:
+            tmp = Path(temp)
+            alias = tmp / "linked-parent"
+            alias.symlink_to(WT_PATH, target_is_directory=True)
+            mock_dir = tmp / "bin"
+            write_mock_cli(mock_dir, "codex", 'touch "$(dirname "$0")/invoked"; exit 1')
+            env = dict(os.environ, PATH=f"{mock_dir}:{os.environ['PATH']}")
+            for folder, run_id in ((WT_PATH / "new-runs", "start"), (WT_PATH.parent, WT_PATH.name),
+                                   (alias / "new-runs", "linked")):
+                with self.subTest(folder=folder):
+                    cfg = real_cfg(run_id=run_id, provider="codex")
+                    config = tmp / "cfg.json"
+                    config.write_text(json.dumps(cfg))
+                    argv = [sys.executable, str(SCRIPTS / "run-autonomous-session.py"), "--config",
+                            str(config), "--runs-dir", str(folder)]
+                    for flags in ([], ["--resume", run_id]):
+                        p = subprocess.run(argv + flags, cwd=REPO_ROOT, env=env, capture_output=True,
+                                           text=True, timeout=10)
+                        self.assertEqual(p.returncode, 2, p.stderr)
+                        self.assertIn("outside the provider worktree", p.stderr)
+                    self.assertFalse((mock_dir / "invoked").exists())
+            self.assertFalse((WT_PATH / "new-runs").exists())
+
+    def test_review_snapshot_covers_index_and_hidden_working_changes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            def git(*args):
+                subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
+            git("init", "-q")
+            file = root / "tracked"
+            file.write_text("original")
+            git("add", "tracked")
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+            snapshot = _supervisor_module().worktree_snapshot
+            initial = snapshot(root)
+            file.write_text("changed")
+            unstaged = snapshot(root)
+            git("add", "tracked")
+            staged = snapshot(root)
+            git("update-index", "--assume-unchanged", "tracked")
+            before_hidden_edit = snapshot(root)
+            file.write_text("hidden change with the same index")
+            self.assertEqual(len({initial, unstaged, staged, before_hidden_edit, snapshot(root)}), 5)
 
     def test_valid_worktree_accepted(self):
         runs = scratch_dir()
@@ -298,14 +345,15 @@ class TestDryRunStateMachine(unittest.TestCase):
         finally:
             shutil.rmtree(runs, ignore_errors=True)
 
-    def test_no_evidence_yields_done_claimed(self):
+    def test_no_evidence_yields_only_a_report(self):
         runs = scratch_dir()
         try:
             cfg = base_run_config(run_id="sm-noev")
             p = supervisor(cfg, runs, "--dry-run", env={"AF_DRYRUN_OMIT_EVIDENCE": "1"})
-            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(p.returncode, 1, p.stderr)
             state = json.loads((runs / "sm-noev" / "run-state.json").read_text())
-            self.assertTrue(all(t["status"] == "done-claimed" for t in state["tasks"]))
+            self.assertEqual(state["stop_reason"], "blocked-all-tasks")
+            self.assertTrue(all(t["status"] == "blocked" for t in state["tasks"]))
         finally:
             shutil.rmtree(runs, ignore_errors=True)
 
@@ -395,7 +443,7 @@ class TestResumeAndRecovery(unittest.TestCase):
         runs = scratch_dir()
         try:
             cfg = real_cfg(run_id="rc-resume",
-                           approved_backlog=[{"id": f"task-{i}", "task": f"Simulated task {i}"}
+                           approved_backlog=[{"id": f"task-{i}", "task": f"Simulated task {i}", "independent_review": "routine"}
                                              for i in range(4)])
             cfg_path = runs / "cfg.json"
             runs.mkdir(parents=True, exist_ok=True)
@@ -427,6 +475,79 @@ class TestResumeAndRecovery(unittest.TestCase):
             self.assertNotIn("in_progress", {t["status"] for t in state["tasks"]})
         finally:
             shutil.rmtree(runs, ignore_errors=True)
+
+    def test_authorization_and_legacy_checkpoint_are_preserved_on_refusal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = Path(tmp)
+            cfg = real_cfg(run_id="rc-bind")
+            self.assertEqual(supervisor(cfg, runs, "--dry-run").returncode, 0)
+            state_file = runs / cfg["run_id"] / "run-state.json"
+            original = state_file.read_bytes()
+            altered = dict(cfg, scope_boundary="a different approved outcome")
+            for config, mode in ((altered, ["--dry-run"]), (cfg, [])):
+                with self.subTest(mode=mode):
+                    p = supervisor(config, runs, "--resume", cfg["run_id"], *mode, env=mock_env())
+                    self.assertIn("configuration or execution mode changed", p.stderr)
+                    self.assertEqual(state_file.read_bytes(), original)
+            legacy = json.loads(original)
+            del legacy["config_digest"]
+            del legacy["worktree_snapshot"]
+            legacy["tasks"][0]["status"] = "done-verified"
+            state_file.write_text(json.dumps(legacy))
+            p = supervisor(cfg, runs, "--dry-run", "--resume", cfg["run_id"])
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn("Legacy checkpoint", p.stderr)
+            self.assertEqual(json.loads(state_file.read_text()), legacy)
+
+    def test_resume_with_dirty_checkpoint_and_inspected_interrupted_edit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = Path(tmp)
+            marker = WT_PATH / "partial-work.txt"
+            self.addCleanup(marker.unlink, missing_ok=True)
+            # Interrupt VERIFY after the actual IMPLEMENT output and edits were checkpointed.
+            step = ('if [[ "$AF_PHASE" == "IMPLEMENT" ]]; then echo partial > "$AF_WORKDIR/partial-work.txt"; fi\n'
+                    'if [[ "$AF_PHASE" == "VERIFY" ]]; then '
+                    'touch "$(dirname "$(dirname "$AF_PROMPT_FILE")")/STOP"; sleep 3; fi\n')
+            stale_evidence = "mock => stale partial assertion"
+            write_mock_cli(runs / "bin", "claude", step + FAST_CLAUDE.replace("mock => ok", stale_evidence))
+            cfg = real_cfg(run_id="rc-partial")
+            p = supervisor(cfg, runs, env=mock_env({"PATH": f"{runs}/bin:{os.environ['PATH']}"}))
+            self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+            run_dir = runs / cfg["run_id"]
+            state_file = run_dir / "run-state.json"
+            checkpoint = json.loads(state_file.read_text())
+            self.assertEqual(checkpoint["stop_reason"], "kill-switch")
+            original = supervisor(cfg, runs, "--print-worktree-snapshot")
+            self.assertEqual(original.returncode, 0, original.stderr)
+            self.assertEqual(checkpoint["worktree_snapshot"], original.stdout.strip())
+            self.assertIn(stale_evidence, checkpoint["tasks"][0]["evidence"])
+            (run_dir / "STOP").unlink()
+            marker.write_text("later interrupted edit")
+            args = ("--resume", cfg["run_id"])
+            p = supervisor(cfg, runs, *args, env=mock_env())
+            self.assertIn("--accept-worktree-snapshot", p.stderr)
+            inspected = supervisor(cfg, runs, "--print-worktree-snapshot").stdout.strip()
+            self.assertNotEqual(inspected, checkpoint["worktree_snapshot"])
+            p = supervisor(cfg, runs, *args, "--accept-worktree-snapshot", checkpoint["worktree_snapshot"], env=mock_env())
+            self.assertNotEqual(p.returncode, 0)
+            self.assertEqual(json.loads(state_file.read_text()), checkpoint)
+            # A matching dirty snapshot can resume without manual acknowledgement.
+            marker.write_text("partial\n")
+            self.assertEqual(supervisor(cfg, runs, "--print-worktree-snapshot").stdout.strip(),
+                             checkpoint["worktree_snapshot"])
+            p = supervisor(cfg, runs, *args, env=mock_env())
+            self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+            resumed = json.loads(state_file.read_text())
+            self.assertEqual(resumed["tasks"][0]["status"], "done-reported")
+            self.assertNotIn(stale_evidence, resumed["tasks"][0]["evidence"])
+            self.assertIn("mock => ok", resumed["tasks"][0]["evidence"])
+            self.assertEqual(resumed["sessions"][-1]["recovery_model"], "handover-injection")
+            # An explicitly inspected in-flight change can also resume.
+            marker.write_text("later interrupted edit")
+            state_file.write_text(json.dumps(checkpoint))
+            p = supervisor(cfg, runs, *args, "--accept-worktree-snapshot", inspected, env=mock_env())
+            self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+            self.assertEqual(json.loads(state_file.read_text())["tasks"][0]["review_revision"], inspected)
 
     def test_corrupt_state_quarantined_on_resume(self):
         runs = scratch_dir()
@@ -693,11 +814,110 @@ class TestEnforceabilityGates(unittest.TestCase):
                        provider_risk_acknowledged=True)
         self._refused(cfg, "read-only is not enforceable on Kimi")
 
+    def test_denied_patterns_are_rejected_before_creating_a_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = Path(tmp)
+            cfg = real_cfg(run_id="g-denied", command_policy={"mode": "read-only", "denied_patterns": ["example"]},
+                           provider_risk_acknowledged=True)
+            for args in ((), ("--dry-run",)):
+                p = supervisor(cfg, runs, *args, env=mock_env())
+                self.assertEqual(p.returncode, 2, p.stderr + p.stdout)
+                self.assertIn("denied_patterns", p.stderr)
+                self.assertFalse((runs / cfg["run_id"]).exists())
+
+    def test_default_review_and_agent_escalation_hold_following_tasks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = Path(tmp)
+            for risk in (None, "routine"):
+                with self.subTest(risk=risk):
+                    task = {"id": "first", "task": "Implement approved change"}
+                    script = FAST_CLAUDE
+                    if risk:
+                        task["independent_review"] = risk
+                        script = script.replace("EVIDENCE: mock", "REVIEW_REQUIRED\\nEVIDENCE: mock")
+                    write_mock_cli(runs / "bin", "claude", script)
+                    cfg = real_cfg(run_id=f"gate-{risk or 'unknown'}",
+                                   approved_backlog=[task, {"id": "later", "task": "Follow-up activity"}])
+                    env = mock_env({"PATH": f"{runs}/bin:{os.environ['PATH']}"})
+                    p = supervisor(cfg, runs, env=env)
+                    self.assertEqual(p.returncode, 1, p.stderr + p.stdout)
+                    folder = runs / cfg["run_id"]
+                    state = json.loads((folder / "run-state.json").read_text())
+                    self.assertEqual(state["stop_reason"], "awaiting-independent-review", p.stdout)
+                    self.assertEqual(state["provider_calls"], 5)
+                    self.assertEqual([t["status"] for t in state["tasks"]], ["awaiting-independent-review", "pending"])
+                    review = state["tasks"][0]
+                    self.assertIn("mock => ok", review["evidence"])
+                    self.assertEqual(review["review_revision"], supervisor(cfg, runs, "--print-worktree-snapshot").stdout.strip())
+                    self.assertIn(review["review_revision"], (folder / "morning-report.md").read_text())
+                    resumed = supervisor(cfg, runs, "--resume", cfg["run_id"], env=env)
+                    self.assertNotEqual(resumed.returncode, 0)
+                    self.assertIn("Independent review is pending", resumed.stderr)
+
     def test_allowlist_requires_ack_on_every_provider(self):
         """KF-M09: allowlist is unimplemented everywhere, including codex."""
         cfg = real_cfg(run_id="g-allow", provider="codex",
                        network_policy={"mode": "allowlist", "allowed_domains": ["example.com"]})
         self._refused(cfg, "allowlist")
+
+    def test_codex_offline_requires_ack_for_external_connections(self):
+        cfg = real_cfg(run_id="g-codex-offline", provider="codex",
+                       network_policy={"mode": "offline"})
+        self._refused(cfg, "MCP/plugin/model connections are not certified offline")
+
+    def test_reported_and_blocked_tasks_do_not_exhaust_the_backlog_successfully(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = Path(tmp)
+            script = r'''
+if grep -q "^Phase IMPLEMENT for task 'blocked'" "$AF_PROMPT_FILE"; then
+    echo '{"session_id":"mock-1","result":"BLOCKER: needs-decision: input required\nPHASE_RESULT: blocked"}'
+    exit 0
+fi
+'''
+            write_mock_cli(runs / "bin", "claude", script + FAST_CLAUDE)
+            cfg = real_cfg(run_id="mixed-blocker", approved_backlog=[
+                {"id": "blocked", "task": "Needs a decision"},
+                {"id": "next", "task": "Routine check", "independent_review": "routine"}])
+            p = supervisor(cfg, runs, env=mock_env({"PATH": f"{runs}/bin:{os.environ['PATH']}"}))
+            self.assertEqual(p.returncode, 1, p.stderr + p.stdout)
+            state = json.loads((runs / cfg["run_id"] / "run-state.json").read_text())
+            self.assertEqual(state["stop_reason"], "blocked-tasks")
+            self.assertEqual([t["status"] for t in state["tasks"]], ["blocked", "done-reported"])
+
+    def test_incompatible_codex_refused_before_starting_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = Path(tmp)
+            write_mock_cli(runs / "bin", "codex", 'echo "codex-cli 0.200.0"')
+            cfg = real_cfg(run_id="g-cli", provider="codex")
+            p = supervisor(cfg, runs, env=mock_env({"PATH": f"{runs}/bin:{os.environ['PATH']}"}))
+            self.assertEqual(p.returncode, 2, p.stderr)
+            self.assertIn("compatibility check failed", p.stderr)
+            self.assertFalse((runs / cfg["run_id"]).exists())
+
+    def test_codex_offline_ack_allows_bounded_mock_run(self):
+        runs = scratch_dir()
+        mock_dir = scratch_dir()
+        try:
+            write_mock_cli(mock_dir, "codex", r'''
+if [[ "${1:-}" == "--version" ]]; then echo "codex-cli 0.159.3"; exit 0; fi
+cat > /dev/null
+printf '{"type":"thread.started","thread_id":"mock-codex"}\n'
+printf '{"type":"item.completed","item":{"type":"agent_message","text":"PHASE_RESULT: ok"}}\n'
+printf '{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":3,"output_tokens":5}}\n'
+''')
+            cfg = real_cfg(run_id="g-codex-offline-ack", provider="codex",
+                           network_policy={"mode": "offline"},
+                           provider_risk_acknowledged=True,
+                           budget={"max_provider_calls": 1})
+            p = supervisor(cfg, runs, env={"PATH": f"{mock_dir}:{os.environ['PATH']}"})
+            self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+            state = json.loads((runs / cfg["run_id"] / "run-state.json").read_text())
+            self.assertEqual(state["provider_calls"], 1)
+            self.assertEqual(state["stop_reason"], "budget")
+            self.assertEqual(state["budget_spent"]["total_tokens"], 15)
+        finally:
+            shutil.rmtree(runs, ignore_errors=True)
+            shutil.rmtree(mock_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

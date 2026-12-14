@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -128,7 +129,90 @@ class TestCodexShim(ShimTestBase):
         self.assertNotIn("resume", argv)
         out = self.last_json(p)
         self.assertEqual(out["session_ref"], "th-1")
-        self.assertEqual(out["tokens"], 18)  # includes cache tokens (KF-L03)
+        self.assertEqual(out["tokens"], 15)  # cached input is already included in input_tokens
+
+    def test_token_totals_remain_unknown_after_any_incomplete_turn(self):
+        valid = {"type": "turn.completed", "usage": {"input_tokens": 0, "output_tokens": 4}}
+        bad_turns = [
+            {"type": "turn.completed", "usage": {"input_tokens": value, "output_tokens": 3}}
+            for value in (None, True, -1, 1.5)
+        ]
+        bad_turns.append({"type": "turn.completed", "usage": {"output_tokens": 3}})
+        bad_turns.append({"type": "turn.started"})
+        for turns, expected in [([bad, valid], None) for bad in bad_turns[:-1]] + [
+                ([valid, bad_turns[-1]], None), ([valid, valid], 8)]:
+            with self.subTest(turns=turns):
+                events = [{"type": "item.completed", "item": {"type": "agent_message", "text": "ok"}}, *turns]
+                args = " ".join(shlex.quote(json.dumps(event)) for event in events)
+                write_mock_cli(self.bin, "codex", self.cli_prelude + RECORDER + f"printf '%s\\n' {args}\n")
+                response = self.run_shim()
+                self.assertEqual(response.returncode, 0, response.stderr)
+                self.assertEqual(self.last_json(response)["tokens"], expected)
+
+    def test_supported_versions_construct_initial_and_resume_commands(self):
+        for version in ("0.144.6", "0.159.3", "0.166.0"):
+            for session_ref in ("", "th-1"):
+                with self.subTest(version=version, resume=bool(session_ref)):
+                    prelude = ('if [[ "${1:-}" == "--version" ]]; then '
+                               f'echo "codex-cli {version}"; exit 0; fi\n')
+                    write_mock_cli(self.bin, "codex", prelude + RECORDER + self.cli_response)
+                    p = self.run_shim(session_ref=session_ref)
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    self.assertEqual(self.last_json(p)["tokens"], 15)
+                    argv = self.argv()
+                    if session_ref:
+                        self.assertEqual(argv[:3], ["exec", "resume", session_ref])
+                        self.assertNotIn("--sandbox", argv)
+                    else:
+                        self.assertEqual(argv[0], "exec")
+                        self.assertIn("--sandbox", argv)
+
+    def test_offline_policy_is_explicit_without_project_config(self):
+        self.assertFalse((self.workdir / ".codex").exists())
+        for session_ref in ("", "th-1"):
+            for command_mode in ("workspace-write", "read-only"):
+                with self.subTest(resume=bool(session_ref), command_mode=command_mode):
+                    p = self.run_shim(session_ref=session_ref, command_mode=command_mode,
+                                      extra_env={"AF_NETWORK_MODE": "offline"})
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    argv = self.argv()
+                    overrides = [argv[i + 1] for i, arg in enumerate(argv) if arg == "-c"]
+                    self.assertIn('approval_policy="never"', overrides)
+                    self.assertIn('sandbox_workspace_write.network_access=false', overrides)
+                    self.assertIn('web_search="disabled"', overrides)
+
+    def test_command_preflight_checks_initial_and_resume_help_and_ignores_override(self):
+        for version, rc in (("0.166.0", 0), ("0.200.0", 2)):
+            with self.subTest(version=version):
+                script = f'if [[ "$1" == "--version" ]]; then echo "codex-cli {version}"; exit 0; fi\n'
+                help_probe = ('if [[ "${!#}" == "--help" ]]; then '
+                              'echo "$1 ${2:-}" >> "${MOCK_RECORD_DIR}/help"; exit 0; fi\n')
+                (self.record / "help").unlink(missing_ok=True)
+                write_mock_cli(self.bin, "codex", script + help_probe + RECORDER)
+                env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}",
+                           MOCK_RECORD_DIR=str(self.record), AF_ACCEPT_UNSUPPORTED_CLI="1")
+                p = subprocess.run([str(SCRIPTS / self.shim), "--check-compatibility"], env=env,
+                                   stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+                self.assertEqual(p.returncode, rc, p.stderr)
+                probes = self.record / "help"
+                self.assertEqual(probes.read_text().splitlines() if probes.exists() else [],
+                                 ["exec --json", "exec resume"] if rc == 0 else [])
+                self.assertFalse((self.record / "argv").exists())
+
+    def test_invalid_network_mode_refused_before_invocation(self):
+        p = self.run_shim(extra_env={"AF_NETWORK_MODE": "invalid"})
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIn("invalid AF_NETWORK_MODE", p.stderr)
+        self.assertFalse((self.record / "argv").exists())
+
+    def test_version_series_must_match_exactly(self):
+        write_mock_cli(self.bin, "codex",
+                       'if [[ "${1:-}" == "--version" ]]; then echo "codex-cli 0.1440.6"; exit 0; fi\n'
+                       + RECORDER + self.cli_response)
+        p = self.run_shim()
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIn("REFUSED", p.stderr)
+        self.assertFalse((self.record / "argv").exists())
 
     def test_resume_never_passes_sandbox_flag(self):
         """CXR-002/KF-H13: `codex exec resume` rejects --sandbox; the shim must use
@@ -309,6 +393,27 @@ class TestClaudeShim(ShimTestBase):
     four shims' was overstated)."""
     shim = "provider-claude.sh"
     cli = "claude"
+
+    def test_missing_usage_is_unknown(self):
+        response = r'''printf '{"session_id":"fixture","result":"PHASE_RESULT: ok"}\n'
+'''
+        write_mock_cli(self.bin, "claude", RECORDER + response)
+        result = self.run_shim()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIsNone(self.last_json(result)["cost_usd"])
+        self.assertIsNone(self.last_json(result)["tokens"])
+
+    def test_token_totals_require_nonnegative_integer_counters(self):
+        valid = {"input_tokens": 0, "output_tokens": 4}
+        invalid = [dict(valid, input_tokens=value) for value in (None, True, -1, 1.5)]
+        invalid.extend(({"output_tokens": 4}, dict(valid, cache_read_input_tokens=None)))
+        for usage, expected in [(item, None) for item in invalid] + [(valid, 4)]:
+            with self.subTest(usage=usage):
+                raw = shlex.quote(json.dumps({"session_id": "fixture", "result": "ok", "usage": usage}))
+                write_mock_cli(self.bin, "claude", RECORDER + f"printf '%s\\n' {raw}\n")
+                response = self.run_shim()
+                self.assertEqual(response.returncode, 0, response.stderr)
+                self.assertEqual(self.last_json(response)["tokens"], expected)
     cli_response = (
         'printf \'{"session_id":"cl-1","result":"PHASE_RESULT: ok","total_cost_usd":0.02,'
         '"usage":{"input_tokens":5,"output_tokens":5,"cache_read_input_tokens":2}}\\n\'\n')
